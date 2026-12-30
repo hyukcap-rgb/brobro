@@ -27,6 +27,8 @@ const PERIODS: { start: string; end: string }[] = [
   { start: "2026-11-25", end: "2026-12-01" },
   { start: "2026-11-17", end: "2026-11-24" },
 ];
+/** 이 작업이 처음 돈 시각. 이 뒤에 이 작업이 만든 결과만 집계·정리한다. */
+const JOB_STARTED_AT = "2026-12-30T05:33:00Z";
 const RETRY_WAIT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 
@@ -67,15 +69,40 @@ async function markFinished(step: string, result: unknown): Promise<void> {
   );
 }
 
+/** 지금까지 새로 찾은 공고를 계정별로 로그에 남긴다(구간마다 재시작돼도 전체 수를 알 수 있게). */
+async function logRecheckSummary(): Promise<void> {
+  const { rows } = await pool.query<{ admin_user_id: number; notice: string; quantities: string }>(
+    `SELECT m.admin_user_id, COALESCE(m.notice_name, m.notice_number) AS notice,
+            string_agg(COALESCE(m.quantity_text, ''), ', ' ORDER BY m.id) AS quantities
+       FROM awarded_matches m JOIN daily_scan_runs r ON r.id = m.scan_run_id
+      WHERE m.created_at >= $1 AND r.trigger_type = 'range' AND m.matched_keyword <> '사용자지정'
+        AND r.target_dates::text NOT LIKE '%2026-12-30%'
+      GROUP BY m.admin_user_id, m.notice_number, m.notice_name ORDER BY min(m.id)`,
+    [JOB_STARTED_AT],
+  );
+  for (const adminId of new Set(rows.map((row) => row.admin_user_id))) {
+    const own = rows.filter((row) => row.admin_user_id === adminId);
+    logger.info(
+      { adminId, noticeCount: own.length, notices: own.slice(0, 80).map((row) => `${row.notice}: ${row.quantities}`) },
+      "누락분 다시 검색: 지금까지 새로 찾은 공고",
+    );
+  }
+}
+
 export async function runMissedRecheck(): Promise<void> {
   const finished = await finishedSteps();
-  // 이 작업의 첫 실행(2026-12-30 14:33~)이 자재 단가 목록의 행을 "수량 확인 필요"로 잘못 넣었다. 그 문구는 이날
-  // 처음 생겼고 이 작업만 썼으므로, 고친 판정으로 다시 넣기 전에 한 번만 지운다.
-  if (!finished.has("cleanup-undecided")) {
-    const removed = await pool.query("DELETE FROM awarded_matches WHERE quantity_text = $1", [UNDECIDED_QUANTITY_TEXT]);
-    await markFinished("cleanup-undecided", { removed: removed.rowCount });
-    logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 잘못 넣은 '수량 확인 필요' 행 정리");
+  // 첫 구간을 고쳐 가며 도는 동안 이 작업이 잘못 넣은 행(1,000㎡ 이하인데 단위를 못 알아본 135㎡, 산출서·1차분의
+  // 빈 수량)을 한 번만 지운다. 이 작업이 시작된 뒤 만든 행으로 한정하므로 예전 결과는 건드리지 않는다.
+  if (!finished.has("cleanup-2")) {
+    const removed = await pool.query(
+      `DELETE FROM awarded_matches WHERE created_at >= $1
+         AND (quantity_text IN ($2, '135 보양면적㎡') OR (notice_name LIKE '회성 꽃리단센터%' AND quantity_text = '10 ㎡'))`,
+      [JOB_STARTED_AT, UNDECIDED_QUANTITY_TEXT],
+    );
+    await markFinished("cleanup-2", { removed: removed.rowCount });
+    logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 이 작업이 잘못 넣은 행 정리");
   }
+  await logRecheckSummary();
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
     .filter((step) => !finished.has(step.key));
@@ -137,6 +164,7 @@ export async function runMissedRecheck(): Promise<void> {
     }
   }
   logger.info({ added }, "누락분 다시 검색 완료");
+  await logRecheckSummary();
 }
 
 /** 서버가 요청을 받기 시작한 뒤 뒤에서 돈다. 실패해도 서버와 매일 검색에는 영향이 없다. */

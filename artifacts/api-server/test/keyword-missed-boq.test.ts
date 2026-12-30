@@ -276,6 +276,19 @@ test("자재 단가 목록(수량 칸이 없는 표)은 '수량 확인 필요'�
   assert.ok(result.excludedReason);
 });
 
+test("단위와 수량을 바꿔 적은 행은 맞바꿔 읽고, 수량 칸이 빈 품목은 '없음'으로 뺀다", async () => {
+  const rows: CellValue[][] = [
+    ["품명", "규격", "단위", "수량", "합계"],
+    ["건축물보양", "부직포", 1560, "㎡"],
+    ["부직포설치", "1차분 물량 없음", "㎡", null, 1942],
+    ["부직포", "단위에 말이 붙음", "보양면적㎡", 135],
+  ];
+  const result = await check(await save("내역서.xlsx", workbook([{ name: "내역서", rows }])));
+  assert.deepEqual(quantities(result), ["1,560 ㎡", "135 ㎡"]);
+  assert.equal(result.found[1]!.need.areaSqm, 135);
+  assert.equal(result.undecided.length, 0);
+});
+
 test("못 읽은 내역서와 뺀 이유를 돌려준다", async () => {
   const empty = await check(await save("내역서.xlsx", zip([{ name: "readme.txt", data: "x" }])));
   assert.ok(empty.unreadReason);

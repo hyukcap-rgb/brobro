@@ -45,7 +45,8 @@ export function classifyDocument(fileNames: string[], segmentTexts: Iterable<str
 type UnitKind = "area" | "length" | "roll" | "weight" | "count" | "lump";
 
 const UNIT_TABLE: { pattern: RegExp; kind: UnitKind; label: string }[] = [
-  { pattern: /^(?:㎡|m²|m2|sqm)$/i, kind: "area", label: "㎡" },
+  // "보양면적㎡"처럼 단위 앞에 말을 붙인 칸도 면적이다.
+  { pattern: /^[가-힣()\s]*(?:㎡|m²|m2|sqm)$/i, kind: "area", label: "㎡" },
   { pattern: /^(?:m|M|미터)$/, kind: "length", label: "m" },
   { pattern: /^(?:롤|ROLL|Roll|roll|R|권)$/, kind: "roll", label: "롤" },
   { pattern: /^(?:kg|KG|Kg|ton|TON|Ton|톤|t)$/, kind: "weight", label: "" },

@@ -355,6 +355,11 @@ function mapGrid(grid: Grid): DocRow[] {
             base.unit ??= joined[2]!.trim();
           }
         }
+        // 머리행은 "단위 | 수량"인데 값은 "156 | ㎡"로 바꿔 적은 내역서(2026-12-30 실제 확인): 둘을 맞바꿔 읽는다.
+        if (base.qty === null && qtyText && unit && UNIT_LIKE.test(qtyText.trim()) && parseNumber(unit) !== null) {
+          base.qty = parseNumber(unit);
+          base.unit = qtyText.trim().slice(0, 20);
+        }
         const money = (cells.get("money") ?? []).map(parseNumber).filter((n): n is number => n !== null);
         base.amt = money.length ? Math.max(...money) : null;
         if (SUM_ITEM.test(compact(item)) || /소\s*계|합\s*계/.test(item)) base.sum = 1;

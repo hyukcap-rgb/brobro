@@ -1249,6 +1249,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           const squeeze = (text: string) => text.replace(/[\s,]/g, "");
           // 숫자 하나하나를 값으로 비교한다(글자로 비교하면 "1"이 아무 행에나 들어 있어 잘못 빠진다).
           const numbersOf = (text: string) => (text.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, "")));
+          // 산출서(9.92)를 내역서(10)에 올림해 적는 정도의 차이는 같은 수량으로 본다.
+          const sameQuantity = (a: number, b: number) => a === b || (b >= 5 && Math.abs(a - b) <= Math.max(0.5, b * 0.01));
           const foundNeeds = dedupedPendingInserts.flatMap((entry) => (entry.need ? [entry.need] : []));
           const needs = [
             ...new Map(foundNeeds.map((need) => [squeeze(`${need.itemName}|${need.specification ?? ""}|${need.quantityText}`), need])).values(),
@@ -1256,7 +1258,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           const candidateInserts = dedupedPendingInserts.filter(
             (entry) =>
               entry.need !== null ||
-              !foundNeeds.some((need) => numbersOf(entry.values.surroundingText ?? "").includes(need.quantity)),
+              !foundNeeds.some((need) => numbersOf(entry.values.surroundingText ?? "").some((n) => sameQuantity(n, need.quantity))),
           );
           let finalInserts = candidateInserts;
           if (candidateInserts.length > 0) {

@@ -298,7 +298,7 @@ export function confirmedRows(rows: DocRow[], keyword: string): DocRow[] {
 
 /**
  * 내역서에 키워드가 있는데 수량을 확정하지 못한 행(2026-12-30 재발 방지).
- * 표 모양을 못 읽었거나(머리행 없음) 수량 칸이 비어 있는 경우다. 수량을 짐작하지는 않지만, 조용히 버리지 않고
+ * 표 모양을 못 읽은(머리행 없음) 경우다. 수량을 짐작하지는 않지만, 조용히 버리지 않고
  * "수량 확인 필요"로 드러내기 위해 돌려준다. 다른 품목·숨김·단가표·합계처럼 이유가 분명한 제외는 들어가지 않는다.
  */
 export function undecidedRows(rows: DocRow[], keyword: string): { row: DocRow; why: string }[] {
@@ -312,8 +312,8 @@ export function undecidedRows(rows: DocRow[], keyword: string): { row: DocRow; w
     if (/호표\s*\d|일위\s*\d|산근\s*\d/.test(row.t) && row.dt === "boq" && !row.sh) continue;
     if (/(?:물자|물정|유물|거가|거래|조사)\/\d/.test(row.t.replace(/\s+/g, ""))) continue;
     if (row.k === "row" && row.item !== undefined) {
-      const named = hit(row.item) ? !isModifier(row.item, keyword) : specNamesMaterial(row.item, row.spec, keyword);
-      if (named && row.qty === null && row.unit) out.push({ row, why: "수량 칸이 비어 있음" });
+      // 수량 칸이 어디인지 알고 그 칸이 비어 있으면(예: 1차분 내역서에 이번 차수 물량이 없는 품목) "모름"이 아니라
+      // "없음"이다. 뺀 이유로 남기고 확인 필요로는 올리지 않는다.
       continue;
     }
     const parts = row.t.split(/\s*\|\s*|\s+/);
