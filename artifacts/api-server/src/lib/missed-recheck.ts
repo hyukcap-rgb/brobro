@@ -106,6 +106,23 @@ async function logRecheckDetails(): Promise<void> {
   for (const row of rows) logger.info(row, "누락분 다시 검색: 공고별 근거");
 }
 
+/** 매일 검색에서 찾던 건수(건수 급감 알림의 기준을 실제 기록으로 정하기 위함). */
+async function logDailyHistory(): Promise<void> {
+  const { rows } = await pool.query<{ adminId: number; line: string }>(
+    `SELECT r.admin_user_id AS "adminId",
+            concat_ws(' ', to_char(r.started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD Dy HH24:MI'), r.status, r.target_dates::text,
+                      '낙찰', r.awards_found, '후보', r.candidates_checked, '행', r.matches_found,
+                      '부직포공고', count(DISTINCT m.notice_number) FILTER (WHERE m.matched_keyword <> '사용자지정'),
+                      '제목공고', count(DISTINCT m.notice_number) FILTER (WHERE m.matched_keyword = '사용자지정')) AS line
+       FROM daily_scan_runs r LEFT JOIN awarded_matches m ON m.scan_run_id = r.id
+      WHERE r.trigger_type = 'schedule' GROUP BY r.id ORDER BY r.id`,
+  );
+  for (const adminId of new Set(rows.map((row) => row.adminId))) {
+    const lines = rows.filter((row) => row.adminId === adminId).map((row) => row.line);
+    for (let i = 0; i < lines.length; i += 30) logger.info({ adminId, lines: lines.slice(i, i + 30) }, "매일 검색 건수 기록");
+  }
+}
+
 export async function runMissedRecheck(): Promise<void> {
   const finished = await finishedSteps();
   // 첫 구간을 고쳐 가며 도는 동안 이 작업이 잘못 넣은 행(1,000㎡ 이하인데 단위를 못 알아본 135㎡, 산출서·1차분의
@@ -121,6 +138,7 @@ export async function runMissedRecheck(): Promise<void> {
   }
   await logRecheckSummary();
   await logRecheckDetails();
+  await logDailyHistory();
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
     .filter((step) => !finished.has(step.key));
