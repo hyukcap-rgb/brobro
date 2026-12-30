@@ -8,7 +8,7 @@ export interface ScanIssue {
   /**
    * unread: 내역서로 보이는데 못 읽음 / excluded: 키워드는 있지만 수량 근거가 아님 / small: 총 1,000㎡ 이하 /
    * suspect: 글자 검색(cross-check.ts)에는 수량까지 있는데 결과에 없음 / outside: 파일 안 다른 시트에 글자만 있음 /
-   * mention: 내역서가 아닌 문서에만 언급(건수만 센다) / awards: 낙찰 목록을 못 받음
+   * mention: 내역서가 아닌 문서에만 언급(건수만 센다) / awards: 나라장터에서 낙찰 목록·상세·첨부 목록을 못 받음
    */
   kind: "unread" | "excluded" | "small" | "suspect" | "outside" | "mention" | "awards";
   noticeNumber: string;
@@ -89,7 +89,7 @@ export function describeIssuesForRun(runId: number): string | null {
   };
   return (
     [
-      part("awards", "받지 못한 낙찰 목록", (issue) => issue.reason),
+      part("awards", "나라장터에서 받지 못한 자료", (issue) => issue.reason),
       part("unread", "못 읽은 내역서", (issue) => `${issue.noticeNumber} ${shorten(issue.fileName, 40)}(${issue.reason})`),
       part("suspect", "이중 확인에서 나온 파일", (issue) => `${issue.noticeNumber} ${shorten(issue.fileName, 40)}`),
     ]

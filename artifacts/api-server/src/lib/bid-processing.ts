@@ -1632,6 +1632,11 @@ export async function ensureAttachmentList(
   return true;
 }
 
+/** 상세나 첨부 목록을 아직 못 받은 공고인가(받았는데 첨부가 없는 것은 빈 목록이 저장돼 있다). */
+export function lacksAttachmentList(detail: Record<string, unknown> | null): boolean {
+  return !detail || (collectInlineAttachments(detail).length === 0 && !Array.isArray(detail[ATCH_FILES_KEY]));
+}
+
 export function isPriorityAttachment(fileName: string): boolean {
   return /(공내역|설계내역|물량내역|산출내역|내역서|수량산출|시방서)/i.test(fileName);
 }

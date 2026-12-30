@@ -149,7 +149,7 @@ function buildAlertBox(params: ScanResultEmailParams): string {
   const lines = [
     ...(params.alerts ?? []),
     ...(awards.length > 0
-      ? [`낙찰 목록 ${awards.length}개를 받지 못해 일부 공고를 확인하지 못했습니다: ${awards.slice(0, 5).map((issue) => issue.reason).join(", ")}`]
+      ? [`나라장터에서 받지 못한 자료가 있어 일부 공고를 확인하지 못했습니다: ${awards.slice(0, 5).map((issue) => issue.reason).join(", ")}`]
       : []),
   ];
   if (lines.length === 0) return "";

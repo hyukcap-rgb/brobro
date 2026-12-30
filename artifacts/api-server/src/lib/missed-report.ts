@@ -180,7 +180,7 @@ async function missingPeriods(): Promise<string[]> {
     admins
       .filter((admin) => period.adminId === undefined || period.adminId === admin.id)
       .filter((admin) => !finished.has(stepKey(period, admin.id)))
-      .map((admin) => `${period.start} ~ ${period.end} (${admin.username} 계정)`),
+      .map((admin) => `${period.start} ~ ${period.end}${period.onlyMissingLookup ? " 중 나라장터에서 상세를 못 받은 공고" : ""} (${admin.username} 계정)`),
   );
 }
 

@@ -62,6 +62,11 @@ export function recordDataGoKrCall(url: string): void {
     .catch((error) => logger.warn({ err: error }, "API 호출 카운터 DB 반영 실패(무시)"));
 }
 
+/** 오늘(KST) 이 서비스가 부른 횟수. */
+export async function callsToday(): Promise<number> {
+  return (await getApiQuotaStatus()).calls;
+}
+
 export async function markDailyScanStarted(): Promise<void> {
   const day = kstToday().key;
   await ensureApiQuotaSchema();

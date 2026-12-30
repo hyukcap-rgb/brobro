@@ -4,6 +4,7 @@ import { copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { and, desc, eq } from "drizzle-orm";
 import { db, dailyScanRunsTable, awardedMatchesTable, noticeDetailCacheTable, type DailyScanRun, type InsertAwardedMatch } from "@workspace/db";
 import {
+  lacksAttachmentList,
   requestBuffer,
   formatServiceKey,
   normalizeItems,
@@ -674,6 +675,12 @@ export interface ScanOptions {
   recheck?: {
     shouldCheck: (noticeNumber: string, detail: Record<string, unknown>) => boolean;
     awardCache: Map<string, Record<string, unknown>[]>;
+    /** 상세나 첨부 목록을 아직 못 받은 공고만 본다. */
+    onlyMissingLookup?: boolean;
+    /** false면 공공데이터를 더 부르지 않는다(07시 자동 검색이 쓸 호출량을 남기기 위함). */
+    mayCallApi?: () => Promise<boolean>;
+    /** 상세나 첨부 목록을 못 받아 건너뛴 공고. */
+    onLookupFailed?: (noticeNumber: string) => void;
   };
 }
 
@@ -724,6 +731,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
     // 요구사항(2026-09-10 사용자 리포트: "부직포 매칭이 하나도 안됨"): data.go.kr
     // 일일 호출 한도 초과로 상세 조회 자체가 실패한 건수를 별도로 센다.
     quotaExceeded: 0,
+    // 2026-12-30: 첨부 목록 조회가 실패하면 "첨부 없음"처럼 지나가 공고가 통째로 빠졌다. 따로 센다.
+    attachmentListFailed: 0,
     // 요구사항(2026-09-11 사용자 제안: "첨부파일을 서버에 저장하고 검색하면
     // 어떨까"): API를 다시 부르지 않고 캐시로 해결한 건수 — 이 수가 클수록
     // 오늘 절약한 API 호출 수라고 보면 된다.
@@ -782,7 +791,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             noticeNumber: `${source} ${date.key}`,
             noticeName: `${source} 낙찰 목록`,
             fileName: "",
-            reason: `${source} ${date.key} 개찰분`,
+            reason: `${source} 낙찰 목록(${date.key} 개찰분)`,
           });
           // 누락분 다시 검색은 한 번뿐이므로, 목록을 못 받은 채 "끝남"으로 적지 않게 실패로 돌려 다시 하게 한다.
           if (options.recheck) throw error;
@@ -817,6 +826,15 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         candidatesChecked += 1;
 
         let detail: Record<string, unknown> | null = await getCachedNoticeDetail(noticeNumber);
+        if (options.recheck) {
+          const missing = lacksAttachmentList(detail);
+          if (options.recheck.onlyMissingLookup && !missing) continue;
+          if (missing && options.recheck.mayCallApi && !(await options.recheck.mayCallApi())) {
+            funnel.quotaExceeded += 1;
+            options.recheck.onLookupFailed?.(noticeNumber);
+            continue;
+          }
+        }
         if (detail) {
           funnel.detailFromCache += 1;
         } else {
@@ -826,6 +844,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           } catch (error) {
             if (error instanceof QuotaExceededError) {
               funnel.quotaExceeded += 1;
+              options.recheck?.onLookupFailed?.(noticeNumber);
               continue;
             }
             logger.warn({ err: error, noticeNumber, source }, "일별 스캔: 공고 상세 조회 실패");
@@ -850,6 +869,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           if (changed) await cacheNoticeDetail(noticeNumber, source, detail);
         } catch (error) {
           logger.warn({ err: error, noticeNumber, source }, "일별 스캔: 첨부파일정보 조회 실패");
+          funnel.attachmentListFailed += 1;
+          options.recheck?.onLookupFailed?.(noticeNumber);
         }
 
         // 요구사항(2026-09-15 사용자 요청: "키워드 2번째를 설정할 수 있도록
@@ -1665,6 +1686,12 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
     // 매칭 결과가 조용히 0건이 되어 "진짜로 해당 키워드가 없다"와 구분이 안
     // 됐다. 화면의 "오류" 컬럼에 원인을 명확히 남겨 혼동을 막는다.
     // 2026-12-30: 내역서로 보이는 파일을 못 읽었거나 수량을 확정하지 못한 것도 같은 칸에 드러낸다.
+    for (const [count, label] of [
+      [funnel.quotaExceeded, "공고 상세(호출 한도 초과)"],
+      [funnel.attachmentListFailed, "공고의 첨부 목록"],
+    ] as const) {
+      if (count > 0) addScanIssue(run.id, { kind: "awards", noticeNumber: label, noticeName: label, fileName: "", reason: `${label} ${count}건` });
+    }
     const quotaMessage =
       funnel.quotaExceeded > 0
         ? `공공데이터포털(data.go.kr) 일일 호출 한도 초과로 ${funnel.quotaExceeded}건의 공고 상세를 확인하지 못했습니다. 보통 자정(KST) 이후 한도가 초기화되니 내일 다시 확인해 주세요.`

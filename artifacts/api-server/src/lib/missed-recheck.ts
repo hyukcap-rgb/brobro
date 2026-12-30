@@ -10,6 +10,7 @@
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { adminUsersTable, db, pool } from "@workspace/db";
+import { callsToday } from "./api-quota";
 import { collectAttachments } from "./bid-processing";
 import { isSpreadsheetName, looksLikeBoqName, UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { createPendingScanRun, executeScanRun, ScanAlreadyRunningError } from "./daily-scan";
@@ -24,6 +25,9 @@ export interface RecheckPeriod {
   end: string;
   /** 그날 낙찰 목록이 덜 와서 아예 안 본 공고가 있다. 놓쳤을 만한 공고만이 아니라 전부 본다. */
   full?: boolean;
+  /** 상세나 첨부 목록을 못 받아 어느 구간에서도 못 본 공고만 본다. 하루 호출 한도가 풀리는 자정 뒤에 돈다. */
+  onlyMissingLookup?: boolean;
+  notBefore?: string;
   /** 이 계정만(없으면 모두). */
   adminId?: number;
 }
@@ -40,11 +44,15 @@ export const PERIODS: RecheckPeriod[] = [
   // 10/30(금)은 두 계정 모두 낙찰 목록이 0건, 12/18(금)은 2번 계정이 평소의 1/4만 받았다.
   { start: "2026-10-30", end: "2026-10-31", full: true },
   { start: "2026-12-18", end: "2026-12-18", full: true, adminId: 2 },
+  // 12/30 오후에 공공데이터 하루 호출 한도가 차서 상세를 못 받은 공고가 생겼다. 자정 뒤에 그 공고들만 다시 본다.
+  { start: "2026-10-30", end: "2026-12-29", onlyMissingLookup: true, notBefore: "2026-12-31T00:05:00+09:00" },
 ];
 export const stepKey = (period: RecheckPeriod, adminId: number) =>
-  `${period.start}~${period.end}${period.full ? "(전체)" : ""}#${adminId}`;
+  `${period.start}~${period.end}${period.full ? "(전체)" : period.onlyMissingLookup ? "(상세 못 받은 공고)" : ""}#${adminId}`;
 /** 이 작업이 처음 돈 시각. 이 뒤에 이 작업이 만든 결과만 집계·정리한다. */
 export const JOB_STARTED_AT = "2026-12-30T05:33:00Z";
+/** 07시 자동 검색 몫(하루 10,000번 중 4,000번)을 남기고 멈춘다. */
+const MAX_CALLS_PER_DAY = 6000;
 const RETRY_WAIT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 
@@ -164,6 +172,7 @@ export async function runMissedRecheck(): Promise<void> {
   logger.info({ steps: steps.length, savedNotices: savedNotices.size }, "누락분 다시 검색 시작");
   let added = 0;
   for (const step of steps) {
+    while (step.period.notBefore && Date.now() < Date.parse(step.period.notBefore)) await sleep(RETRY_WAIT_MS / 2);
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       while (isDailyScanWindow()) await sleep(RETRY_WAIT_MS);
       let run;
@@ -176,11 +185,16 @@ export async function runMissedRecheck(): Promise<void> {
         attempt -= 1;
         continue;
       }
+      const lookupFailed = new Set<string>();
       const done = await executeScanRun(run, {
         recheck: {
           awardCache,
+          onlyMissingLookup: step.period.onlyMissingLookup,
+          mayCallApi: async () => (await callsToday()) < MAX_CALLS_PER_DAY,
+          onLookupFailed: (noticeNumber) => lookupFailed.add(noticeNumber),
           shouldCheck: (noticeNumber, detail) =>
             step.period.full === true ||
+            step.period.onlyMissingLookup === true ||
             savedNotices.has(noticeNumber) || collectAttachments(detail).some((attachment) => wasLikelyUnread(attachment.name)),
         },
       });
@@ -193,6 +207,7 @@ export async function runMissedRecheck(): Promise<void> {
         runId: run.id,
         status: done.status,
         matchesFound: done.matchesFound,
+        lookupFailed: lookupFailed.size,
         noticeCount: notices.length,
         notices: notices.slice(0, 60),
         unread: issues.filter((issue) => issue.kind === "unread").length,
@@ -207,6 +222,12 @@ export async function runMissedRecheck(): Promise<void> {
         for (const rest of steps) await markFinished(rest.key, { status: "cancelled" });
         logger.info("누락분 다시 검색: 사용자가 중지해 남은 구간도 하지 않음");
         return;
+      }
+      if (done.status === "completed" && step.period.onlyMissingLookup && lookupFailed.size > 0) {
+        // 아직도 못 받은 공고가 있으면 끝났다고 적지 않는다(모음 메일에 빠진 것으로 나온다).
+        added += done.matchesFound;
+        if (attempt < MAX_ATTEMPTS) await sleep(RETRY_WAIT_MS);
+        continue;
       }
       if (done.status === "completed") {
         added += done.matchesFound;
