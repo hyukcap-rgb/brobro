@@ -154,8 +154,10 @@ test("품명은 작업 이름이고 규격 칸에 부직포가 적힌 행", asyn
     ["토목섬유", "부직포, 400g/㎡", "M2", 2500],
     ["건축물보양 - 석재면, 테라조면", "부직포", "M2", 656],
     ["건축물보양<타일면>", "부직포 깔기및해체", "M2", 90],
+    ["바닥보양 설치 및 해체", "합판4.8mm+부직포", "M2", 530],
+    ["부직포설치및철거", "주거지할증", "M2", 262],
   ];
-  assert.deepEqual(quantities(await check(await save("공내역서.xlsx", workbook([{ name: "공내역서", rows }])))), ["1,178 ㎡", "2,500 ㎡", "656 ㎡", "90 ㎡"]);
+  assert.deepEqual(quantities(await check(await save("공내역서.xlsx", workbook([{ name: "공내역서", rows }])))), ["1,178 ㎡", "2,500 ㎡", "656 ㎡", "90 ㎡", "530 ㎡", "262 ㎡"]);
 });
 
 test("파일 이름에 '공고'가 있거나 시트 이름에 '단가'가 있는 진짜 내역서", async () => {
@@ -230,6 +232,16 @@ test("PDF 내역서의 머리행 글자가 벌어져 있어도 수량 칸을 찾
   ].join("\n");
   const rows = confirmedRows(rowsFromPdfText(text, "내역서.pdf"), "부직포");
   assert.deepEqual(rows.map((row) => [row.item, row.qty, row.unit]), [["부직포설치", 1330, "㎡"]]);
+});
+
+test("머리행의 '관급자재' 열 제목은 무시하고, '관급자재' 구분 행 아래는 계속 뺀다", async () => {
+  const rows: CellValue[][] = [
+    ["품명", "규격", "단위", "수량", "비고", "기계경비", "관급자재", "사급자재"],
+    ["부직포설치", "600g/㎡", "㎡", 3000],
+    ["3", "관급자재", null, null],
+    ["부직포", "관급분", "㎡", 7777],
+  ];
+  assert.deepEqual(quantities(await check(await save("내역서.xlsx", workbook([{ name: "공종별내역서", rows }])))), ["3,000 ㎡"]);
 });
 
 test("비고 칸의 '관급'은 그 행에만 적용된다", async () => {

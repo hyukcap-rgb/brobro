@@ -548,12 +548,18 @@ async function extractHwp5(filePath: string): Promise<ExtractedSegment[]> {
 // 문단/줄 순서), 그 순서를 따라가며 "지금 어느 구분 아래인지"를 갱신하면 별도
 // 포맷별 파싱 없이도 전체 포맷에 동일하게 적용할 수 있다. 시트가 바뀌면(새
 // 내역서/새 표) 상태를 초기화한다.
-// 2026-12-30: "관급"이 구분 행이 아니라 품목 행의 비고 칸에 적힌 경우(예: "레미콘 | 25-21-12 | ㎥ | 80 | 관급")에는
-// 그 행 하나만 관급이다. 예전에는 그 칸 뒤로 시트 끝까지 전부 관급으로 보아 뒤에 나오는 부직포까지 빠질 수 있었다.
-function isRemarkCell(segment: ExtractedSegment, label: string): boolean {
-  if (!segment.sheet || !segment.itemContext) return false;
+// 2026-12-30: "관급"이 적혀 있다고 다 구분 행이 아니다. 실제 내역서에서 셋을 가려야 했다.
+//  heading 구분 행("관급자재", "3 | 관급자재 | 식 | 1") → 그 아래가 전부 관급
+//  row     품목 행의 비고 칸("레미콘 | 25-21-12 | ㎥ | 80 | 관급") → 그 행만 관급
+//  column  머리행의 열 제목("품명 | 규격 | … | 관급자재 | 사급자재") → 아무 뜻 없음
+// 예전에는 전부 heading으로 보아, 머리행이나 레미콘 한 줄 때문에 그 시트의 부직포가 통째로 빠졌다.
+function materialLabelScope(segment: ExtractedSegment, label: string): "heading" | "row" | "column" {
+  if (!segment.sheet || !segment.itemContext) return "heading";
   const cells = segment.itemContext.split(" | ").map((part) => part.replace(/^(?:[A-Z]{1,3}\d+|R\d+C\d+)=/, "").trim());
-  return cells.length >= 3 && cells[0] !== label && cells.some((cell) => /^[\d,]+(?:\.\d+)?$/.test(cell));
+  const at = cells.findIndex((cell) => cell.replace(/[:：]\s*$/, "").trim() === label);
+  // 행이 길어 문맥이 잘렸으면(at < 0) 라벨은 뒤쪽 칸이다. 앞 칸에 한글이 없으면(번호·코드뿐) 라벨이 품명 자리다.
+  if (at >= 0 && !cells.slice(0, at).some((cell) => /[가-힣]/.test(cell))) return "heading";
+  return cells.some((cell) => /^[\d,]+(?:\.\d+)?$/.test(cell)) ? "row" : "column";
 }
 
 export function tagMaterialSections(segments: ExtractedSegment[]): void {
@@ -569,7 +575,12 @@ export function tagMaterialSections(segments: ExtractedSegment[]): void {
     }
     const label = segment.text.trim().replace(/[:：]\s*$/, "");
     const isLabel = /^(?:관급|사급)(?:자재)?$/.test(label);
-    if (isLabel && isRemarkCell(segment, label)) {
+    const scope = isLabel ? materialLabelScope(segment, label) : "heading";
+    if (scope === "column") {
+      segment.section = current;
+      continue;
+    }
+    if (scope === "row") {
       const rowSection = label.startsWith("관급") ? "관급자재" : "사급자재";
       segment.section = rowSection;
       for (let j = i - 1; j >= 0 && segments[j]!.sheet === segment.sheet && segments[j]!.itemContext === segment.itemContext; j--) {

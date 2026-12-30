@@ -67,8 +67,8 @@ function workKind(unit: string | undefined): Evidence["work"] {
 // ---------- 키워드가 품명의 본체인가, 다른 제품의 수식어인가 ----------
 // "PE 부직포(4T)", "부직포 깔기", "부직포 포설공사" → 본체
 // "부직포 부착형 배수판", "앵커볼트"(키워드 앵커) → 수식어(다른 제품)
-const WORK_WORD = /^(깔기|설치|포설|시공|부설|부착|운반|작업|접합|보수|교체|철거|재료|자재|구입|구매|공사|공|품|제품|포함|별도|등|외|기타|타설|포장|도포|도장|붙임|마감|보강|덮기|씌우기|감기|두께|규격|사급|관급|할증|손료|가공|조립|제작|매설|설치비|시공비|재료비|운반비|자재비|및|보양|양생|보호|덮개|피복|매트|필터|시트|원단|롤)$/;
-const WORK_SUFFIX = /(공사|작업|설치|시공|깔기|포설|부설|운반|설치비|시공비|재료비|자재비)$/;
+const WORK_WORD = /^(깔기|설치|포설|시공|부설|부착|운반|작업|접합|보수|교체|철거|재료|자재|구입|구매|공사|공|품|제품|포함|별도|등|외|기타|타설|포장|도포|도장|붙임|마감|보강|덮기|씌우기|감기|두께|규격|사급|관급|할증|손료|가공|조립|제작|매설|설치비|시공비|재료비|운반비|자재비|및|해체|제거|설치및철거|설치및해체|보양|양생|보호|덮개|피복|매트|필터|시트|원단|롤)$/;
+const WORK_SUFFIX = /(공사|작업|설치|시공|깔기|포설|부설|운반|철거|해체|제거|설치비|시공비|재료비|자재비)$/;
 const ATTRIBUTE_SUFFIX = /(색|형|용|식|급|성|질|겸)$/;
 
 export function isModifier(item: string, keyword: string): boolean {
@@ -108,13 +108,19 @@ const SPEC_ATTACHED = /^\s*(?:\)|\]|,)?\s*(?:부착|접착|일체|포함|미포�
 export function specNamesMaterial(item: string | undefined, spec: string | undefined, keyword: string): boolean {
   if (!item || !spec) return false;
   const name = normalizeForMatch(item).replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/\s+/g, "");
+  // "바닥보양 설치 및 해체 | 합판4.8mm+부직포"처럼 보양·양생은 이름 어디에 있어도 깔아 두는 자재를 뜻한다.
+  if (/보양|양생/.test(name)) return !SPEC_ATTACHED.test(specRest(spec, keyword) ?? "제외");
   // "건축물보양 - 석재면, 테라조면"처럼 뒤에 부위를 덧붙인 이름은 나눠서 본다(실제 누락 확인).
   if (!name.split(/[-–,:/·<>〈〉_]/).some((part) => GENERIC_ITEM.test(part))) return false;
+  return !SPEC_ATTACHED.test(specRest(spec, keyword) ?? "제외");
+}
+
+/** 규격 글에서 키워드 바로 뒤의 글(공백 제거). 키워드가 없으면 null. */
+function specRest(spec: string, keyword: string): string | null {
   const text = normalizeForMatch(spec).replace(/\s+/g, "");
   const needle = squash(keyword);
   const at = text.indexOf(needle);
-  if (at < 0) return false;
-  return !SPEC_ATTACHED.test(text.slice(at + needle.length));
+  return at < 0 ? null : text.slice(at + needle.length);
 }
 
 // 공종 키워드(도장공사, 방수공사 …)는 내역서의 공종 제목 행에서도 의미가 있다.
@@ -303,6 +309,7 @@ export function undecidedRows(rows: DocRow[], keyword: string): { row: DocRow; w
     if (row.hid || row.hd || row.sum || row.nq || !hit(row.t)) continue;
     // 자재조서·단가 목록은 수량표가 아니다(시트 이름이나 "물자/337/" 같은 가격 출처 표시로 알아본다).
     if (row.sh && isReferenceKind(row.sh)) continue;
+    if (/호표\s*\d|일위\s*\d|산근\s*\d/.test(row.t) && row.dt === "boq" && !row.sh) continue;
     if (/(?:물자|물정|유물|거가|거래|조사)\/\d/.test(row.t.replace(/\s+/g, ""))) continue;
     if (row.k === "row" && row.item !== undefined) {
       const named = hit(row.item) ? !isModifier(row.item, keyword) : specNamesMaterial(row.item, row.spec, keyword);

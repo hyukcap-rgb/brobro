@@ -1127,7 +1127,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               if (check.undecided.length > 0) {
                 funnel.needUndecided += check.undecided.length;
                 logger.warn(
-                  { noticeNumber, fileName: path.basename(searchablePath), rows: check.undecided.map((u) => ({ why: u.why, text: u.row.t.slice(0, 160) })) },
+                  { noticeNumber, fileName: path.basename(searchablePath), rows: check.undecided.map((u) => ({ why: u.why, text: u.match.originalText.slice(0, 240) })), headers: check.headers },
                   "일별 스캔[소요량]: 내역서에 키워드가 있으나 수량 칸을 확정하지 못함 — 수량 확인 필요로 남김",
                 );
               }

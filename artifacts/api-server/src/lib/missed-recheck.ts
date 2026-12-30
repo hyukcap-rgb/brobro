@@ -14,10 +14,11 @@ import { collectAttachments } from "./bid-processing";
 import { isSpreadsheetName, looksLikeBoqName, UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { createPendingScanRun, executeScanRun, ScanAlreadyRunningError } from "./daily-scan";
 import { logger } from "./logger";
+import { listAwardedMatchesForRun } from "./matches-store";
 import { SCAN_ROOT } from "./scan-storage";
 import { takeScanIssues } from "./scan-issues";
 
-const JOB_NAME = "missed-boq-2026-12-30";
+const JOB_NAME = "missed-boq-2026-12-30-b";
 const PERIODS: { start: string; end: string }[] = [
   { start: "2026-12-23", end: "2026-12-29" },
   { start: "2026-12-16", end: "2026-12-22" },
@@ -106,10 +107,16 @@ export async function runMissedRecheck(): Promise<void> {
         },
       });
       const issues = takeScanIssues(run.id);
+      const inserted = await listAwardedMatchesForRun(run.id);
+      const notices = [
+        ...new Map(inserted.map((m) => [m.noticeNumber, `${m.noticeName ?? m.noticeNumber}: ${inserted.filter((x) => x.noticeNumber === m.noticeNumber).map((x) => x.quantityText).join(", ")}`])).values(),
+      ];
       const result = {
         runId: run.id,
         status: done.status,
         matchesFound: done.matchesFound,
+        noticeCount: notices.length,
+        notices: notices.slice(0, 60),
         unread: issues.filter((issue) => issue.kind === "unread").length,
         small: issues.filter((issue) => issue.kind === "small").length,
         excluded: issues.filter((issue) => issue.kind === "excluded").length,

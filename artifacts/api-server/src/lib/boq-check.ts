@@ -37,6 +37,8 @@ export interface BoqCheck {
   excludedReason: string | null;
   /** 뺀 행의 글(나중에 판정이 맞았는지 로그로 확인할 수 있게). */
   excludedSample?: string;
+  /** 표의 머리행 글(수량 칸을 못 찾은 이유를 로그에서 확인하기 위함). */
+  headers?: string[];
   /** 내역서로 보이는데 읽지 못한 이유. 정상이면 null. */
   unreadReason: string | null;
 }
@@ -158,6 +160,10 @@ export async function checkBoqFile(
     if (open) result.undecided.push({ match: pair(open.row, keyword), matchedKeyword: keyword, row: open.row, why: open.why });
     else if (cellOnly) result.undecided.push({ match: pair(cellOnly, keyword), matchedKeyword: keyword, row: cellOnly, why: "한글 문서의 표를 읽지 못함" });
     else reason ??= rejectionReason(rows, keyword);
+  }
+  if (result.undecided.length > 0) {
+    const sheet = result.undecided[0]!.row.sh;
+    result.headers = rows.filter((row) => row.hd && row.sh === sheet).slice(0, 2).map((row) => row.t.slice(0, 200));
   }
   if (result.found.length === 0 && result.undecided.length === 0) {
     result.excludedReason = reason ?? "수량이 적힌 품목 행이 아님";
