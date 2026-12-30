@@ -1247,6 +1247,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           // 파일에서 나올 수 있으므로, 총 소요량은 파일이 달라도 품목·규격·수량이 같으면 한 번만 더한다. 같은
           // 이유로 수량을 이미 찾은 공고에서 그 수량이 적힌 "확인 필요" 행(다른 형식의 사본)은 뺀다.
           const squeeze = (text: string) => text.replace(/[\s,]/g, "");
+          // 숫자 하나하나를 값으로 비교한다(글자로 비교하면 "1"이 아무 행에나 들어 있어 잘못 빠진다).
+          const numbersOf = (text: string) => (text.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, "")));
           const foundNeeds = dedupedPendingInserts.flatMap((entry) => (entry.need ? [entry.need] : []));
           const needs = [
             ...new Map(foundNeeds.map((need) => [squeeze(`${need.itemName}|${need.specification ?? ""}|${need.quantityText}`), need])).values(),
@@ -1254,7 +1256,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           const candidateInserts = dedupedPendingInserts.filter(
             (entry) =>
               entry.need !== null ||
-              !foundNeeds.some((need) => squeeze(entry.values.surroundingText ?? "").includes(String(need.quantity))),
+              !foundNeeds.some((need) => numbersOf(entry.values.surroundingText ?? "").includes(need.quantity)),
           );
           let finalInserts = candidateInserts;
           if (candidateInserts.length > 0) {
