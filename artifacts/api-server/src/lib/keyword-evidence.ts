@@ -108,7 +108,8 @@ const SPEC_ATTACHED = /^\s*(?:\)|\]|,)?\s*(?:부착|접착|일체|포함|미포�
 export function specNamesMaterial(item: string | undefined, spec: string | undefined, keyword: string): boolean {
   if (!item || !spec) return false;
   const name = normalizeForMatch(item).replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/\s+/g, "");
-  if (!GENERIC_ITEM.test(name)) return false;
+  // "건축물보양 - 석재면, 테라조면"처럼 뒤에 부위를 덧붙인 이름은 나눠서 본다(실제 누락 확인).
+  if (!name.split(/[-–,:/·<>〈〉_]/).some((part) => GENERIC_ITEM.test(part))) return false;
   const text = normalizeForMatch(spec).replace(/\s+/g, "");
   const needle = squash(keyword);
   const at = text.indexOf(needle);
