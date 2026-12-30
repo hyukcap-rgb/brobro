@@ -66,7 +66,7 @@ function workKind(unit: string | undefined): Evidence["work"] {
 // ---------- 키워드가 품명의 본체인가, 다른 제품의 수식어인가 ----------
 // "PE 부직포(4T)", "부직포 깔기", "부직포 포설공사" → 본체
 // "부직포 부착형 배수판", "앵커볼트"(키워드 앵커) → 수식어(다른 제품)
-const WORK_WORD = /^(깔기|설치|포설|시공|부설|부착|운반|작업|접합|보수|교체|철거|재료|자재|구입|구매|공사|공|품|제품|포함|별도|등|외|기타|타설|포장|도포|도장|붙임|마감|보강|덮기|씌우기|감기|두께|규격|사급|관급|할증|손료|가공|조립|제작|매설|설치비|시공비|재료비|운반비|자재비|및)$/;
+const WORK_WORD = /^(깔기|설치|포설|시공|부설|부착|운반|작업|접합|보수|교체|철거|재료|자재|구입|구매|공사|공|품|제품|포함|별도|등|외|기타|타설|포장|도포|도장|붙임|마감|보강|덮기|씌우기|감기|두께|규격|사급|관급|할증|손료|가공|조립|제작|매설|설치비|시공비|재료비|운반비|자재비|및|보양|양생|보호|덮개|피복|매트|필터|시트|원단|롤)$/;
 const WORK_SUFFIX = /(공사|작업|설치|시공|깔기|포설|부설|운반|설치비|시공비|재료비|자재비)$/;
 const ATTRIBUTE_SUFFIX = /(색|형|용|식|급|성|질|겸)$/;
 
@@ -93,6 +93,26 @@ function restIsOtherProduct(restRaw: string): boolean {
   const last = words[words.length - 1]!;
   if (WORK_WORD.test(last) || WORK_SUFFIX.test(last) || ATTRIBUTE_SUFFIX.test(last)) return false;
   return true;
+}
+
+// ---------- 규격 칸에 적힌 키워드 ----------
+// 학교·건축 내역서는 "건축물보양 | 부직포 깔기 | M2 | 1,178", "토목섬유 | 부직포 400g/㎡"처럼 품명에는 작업·자재
+// 종류만 적고 실제 자재는 규격 칸에 적는다. 예전에는 규격 칸의 키워드를 전부 "다른 품목"으로 보고 뺐다
+// (2026-12-30 누락 확인: 용문면 두루누리센터 1,178㎡ 등). 품명이 작업·자재 종류를 뜻하는 말이고, 규격에서
+// 키워드가 부속 설명(부착형·포함·제외)이 아니라 자재 그 자체일 때만 그 자재의 소요량으로 본다.
+const GENERIC_ITEM =
+  /(보양|양생|보호|깔기|깔개|포설|부설|덮기|덮개|씌우기|설치|시공|작업|공사|피복|여과재?|필터재?|필터매트|토목섬유|섬유|지오텍스타일|매트|시트|자재|재료)$/;
+const SPEC_ATTACHED = /^\s*(?:\)|\]|,)?\s*(?:부착|접착|일체|포함|미포함|불포함|제외|별도|감기|감싸|마감|면\b|층\b|형\b|붙임|내장|피복|코팅|라미|합지)/;
+
+export function specNamesMaterial(item: string | undefined, spec: string | undefined, keyword: string): boolean {
+  if (!item || !spec) return false;
+  const name = normalizeForMatch(item).replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/\s+/g, "");
+  if (!GENERIC_ITEM.test(name)) return false;
+  const text = normalizeForMatch(spec).replace(/\s+/g, "");
+  const needle = squash(keyword);
+  const at = text.indexOf(needle);
+  if (at < 0) return false;
+  return !SPEC_ATTACHED.test(text.slice(at + needle.length));
 }
 
 // 공종 키워드(도장공사, 방수공사 …)는 내역서의 공종 제목 행에서도 의미가 있다.
@@ -154,7 +174,11 @@ function classifyRow(row: DocRow, keyword: string, hit: (s: string | undefined) 
   if ((row.dt === "boq" || row.dt === "qty") && row.k === "row" && row.item !== undefined) {
     if (row.sum) return rowEvidence(row, "X", "소계·합계 행");
     if (!hit(row.item)) {
-      if (hit(row.spec)) return rowEvidence(row, "X", "다른 품목의 규격 칸");
+      if (hit(row.spec)) {
+        if (!specNamesMaterial(row.item, row.spec, keyword)) return rowEvidence(row, "X", "다른 품목의 규격 칸");
+        if ((row.qty ?? 0) > 0) return rowEvidence(row, "A", `${DOC_TYPE_LABEL[row.dt]} 규격·수량 확인`);
+        return rowEvidence(row, "X", "수량 없음(0 또는 빈 칸)");
+      }
       return rowEvidence(row, "D", "내역 비고·기타 칸에만 있음");
     }
     if (isModifier(row.item, keyword)) return rowEvidence(row, "X", "다른 제품 이름의 일부");
@@ -258,8 +282,37 @@ export function confirmedRows(rows: DocRow[], keyword: string): DocRow[] {
   const refs = referencedHo(rows);
   const out: DocRow[] = [];
   for (const row of rows) {
-    if (!hit(row.item)) continue;
+    if (!hit(row.item) && !hit(row.spec)) continue;
     if (classifyRow(row, keyword, hit, refs).lv === "A") out.push(row);
   }
   return out;
+}
+
+/**
+ * 내역서에 키워드가 있는데 수량을 확정하지 못한 행(2026-12-30 재발 방지).
+ * 표 모양을 못 읽었거나(머리행 없음) 수량 칸이 비어 있는 경우다. 수량을 짐작하지는 않지만, 조용히 버리지 않고
+ * "수량 확인 필요"로 드러내기 위해 돌려준다. 다른 품목·숨김·단가표·합계처럼 이유가 분명한 제외는 들어가지 않는다.
+ */
+export function undecidedRows(rows: DocRow[], keyword: string): { row: DocRow; why: string }[] {
+  const hit = makeMatcher(keyword);
+  const out: { row: DocRow; why: string }[] = [];
+  for (const row of rows) {
+    if (row.dt !== "boq" && row.dt !== "qty") continue;
+    if (row.hid || row.hd || row.sum || !hit(row.t)) continue;
+    if (row.k === "row" && row.item !== undefined) {
+      const named = hit(row.item) ? !isModifier(row.item, keyword) : specNamesMaterial(row.item, row.spec, keyword);
+      if (named && row.qty === null && row.unit) out.push({ row, why: "수량 칸이 비어 있음" });
+      continue;
+    }
+    const parts = row.t.split(/\s*\|\s*|\s+/);
+    const unitAt = parts.findIndex((part) => isUnit(part));
+    if (row.t.length > 200 || unitAt < 0 || numbersIn(row) < 1) continue;
+    out.push({ row, why: "표 머리행(품명·수량)을 찾지 못함" });
+  }
+  return out;
+}
+
+/** 내역서에 키워드가 있지만 뺀 이유(가장 센 근거 하나). 알림·메일의 "제외한 공고" 설명에 쓴다. */
+export function rejectionReason(rows: DocRow[], keyword: string): string | null {
+  return classifyKeyword(rows, keyword, "")?.why ?? null;
 }

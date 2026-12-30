@@ -47,3 +47,6 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# 회귀 테스트 임시 산출물
+.test-build

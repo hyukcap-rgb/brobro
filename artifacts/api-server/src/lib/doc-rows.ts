@@ -13,7 +13,18 @@ import { open, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import * as unzipper from "unzipper";
-import { decodeXml, extractSegmentsInProcess, stripXml } from "./extract-core";
+import {
+  decodeXml,
+  extractSegmentsInProcess,
+  isLegacyWorkbook,
+  isRealBoqName,
+  readXlsbRows,
+  sharedStringText,
+  stripXml,
+  unprefixOoxml,
+  zipWorkbookKind,
+  type SheetRowsJson,
+} from "./extract-core";
 
 const execFileAsync = promisify(execFile);
 
@@ -63,16 +74,37 @@ const DOC_PATTERNS: [DocType, RegExp][] = [
 ];
 
 export function docTypeOf(name: string): DocType | null {
-  for (const [dt, re] of DOC_PATTERNS) if (re.test(name)) return dt;
+  for (const [dt, re] of DOC_PATTERNS) {
+    if (!re.test(name)) continue;
+    // "공내역서(단가포함)"은 단가표가 아니라 내역서다(2026-12-30).
+    return dt === "price" && isRealBoqName(name) ? "boq" : dt;
+  }
   return null;
+}
+
+/** `pdftotext -layout`이 뽑은 글자에서 표 행을 읽는다(회귀 테스트용: PDF 파일 없이 머리행 인식을 확인). */
+export function rowsFromPdfText(text: string, fileName: string): DocRow[] {
+  return pdfTextGrids(text, fileName, fileTypeOf(fileName)).flatMap((grid) => mapGrid(grid));
+}
+
+/** 첨부 파일 이름의 문서 종류. "공내역서 및 단가산출서"처럼 내역서가 함께 든 파일은 내역서로 시작한다
+ * (시트 이름·본문 제목이 일위대가·단가산출이면 그 구간은 따로 그 종류가 된다). */
+function fileTypeOf(name: string): DocType {
+  const dt = docTypeOf(name) ?? "other";
+  return (dt === "ilwi" || dt === "price") && /내\s*역/.test(name) ? "boq" : dt;
 }
 
 // ---------- 머리행·열 대응 ----------
 const compact = (s: string) => s.replace(/\s+/g, "");
-const ITEM_H = /^(품명|공종|명칭|품목|공종명|공종명칭|공사명|항목|자재명|품명및규격|공종및규격|세부공종|작업명|공정|내용|공종및품명|품명규격|종목|구분)$/;
+const ITEM_H = /^(품명|공종|명칭|품목|공종명|공종명칭|공사명|항목|자재명|품명및규격|공종및규격|세부공종|작업명|공정|내용|공종및품명|품명규격|종목|구분|품명및공종|명칭및규격|공종명및규격|공종별|자재명칭|재료명|물품명|세부내역|공사내역|항목명)$/;
+// "공종 | 품명 | 규격 | 수량 | 단위"처럼 번호·분류 칸(공종·구분)과 품명 칸이 함께 있는 표(조달청 표준 내역서 양식)는
+// 품명 칸이 진짜 품목이다. 왼쪽의 "공종"을 품명으로 잡으면 "1.", "가." 같은 번호만 품목으로 남고 실제 품목
+// 행(공종 칸이 빈 행)은 하나도 안 읽힌다. narafile은 2026-11-24에 고쳤지만 brog2b에는 그 전(11-17) 코드가
+// 들어와 있어 2026-12-30까지 토목·조경 내역서의 부직포가 통째로 빠졌다(예: 사곡 호계 파크골프장 13,506㎡).
+const ITEM_WEAK_H = /^(공종|구분|공정|내용|종목|항목|공종별)$/;
 const SPEC_H = /^(규격|사양|규격및사양|형식|규격\(사양\)|치수|규격치수)$/;
 const UNIT_H = /^(단위|단위\(.*\))$/;
-const QTY_H = /^(수량|물량|설계수량|수량\(.*\)|산출수량|총수량|계약수량)$/;
+const QTY_H = /^(당초|변경|설계|산출|도급|계약|발주|전체|금회|총)?(수량|물량)(\(.*\))?$/;
 const MONEY_H = /금액|합계|재료비|노무비|경비|단가|공급가|소계|계$/;
 const REF_H = /비고|코드|호표|산출근거|일위대가|산근|근거/;
 const SUM_ITEM = /^(\[?소계\]?|\[?합계\]?|계|총계|누계|직접공사비|순공사비|공사원가|총공사비|도급액|부가가치세|일반관리비|이윤)$/;
@@ -109,16 +141,43 @@ interface Mapping {
   centers: { c: number; e: number; role: string }[];
 }
 
+// PDF 내역서의 머리행은 "품    명", "수    량 단위"처럼 글자를 벌려 써서, 두 칸 띄어쓰기로 덩어리를 나누면
+// "품"·"명"이 따로 떨어지거나 "량 단위"가 붙는다. 한 글자씩 떨어진 머리말을 다시 이어 붙인다(2026-12-30).
+const SPREAD_HEADS = new Set([
+  "품명", "공종", "명칭", "품목", "규격", "단위", "수량", "물량", "비고", "단가", "금액", "합계", "경비", "노무비", "재료비", "공종명",
+]);
+function mergeSpreadHeader(row: GridRow): GridRow {
+  if (!row.groups) return row;
+  const merged: Cell[] = [];
+  for (let i = 0; i < row.cells.length; i++) {
+    let joined = 1;
+    if (row.cells[i]!.text.length === 1) {
+      for (let n = 2; n <= 3 && i + n <= row.cells.length; n++) {
+        const part = row.cells.slice(i, i + n);
+        if (part.every((cell) => cell.text.length === 1) && SPREAD_HEADS.has(part.map((cell) => cell.text).join(""))) joined = n;
+      }
+    }
+    const part = row.cells.slice(i, i + joined);
+    const last = part[part.length - 1]!;
+    merged.push({ c: part[0]!.c, e: last.e ?? last.c, text: part.map((cell) => cell.text).join("") });
+    i += joined - 1;
+  }
+  return { ...row, groups: merged };
+}
+
 function headerOf(row: GridRow): Mapping | null {
   let item: number | undefined;
   let spec: number | undefined;
   let unit: number | undefined;
   let qty: number | undefined;
+  let itemWeak = false;
   for (const cell of row.groups ?? row.cells) {
     const t = compact(cell.text);
     if (!t || t.length > 12) continue;
-    if (item === undefined && ITEM_H.test(t)) item = cell.c;
-    else if (spec === undefined && SPEC_H.test(t)) spec = cell.c;
+    if (ITEM_H.test(t) && (item === undefined || (itemWeak && !ITEM_WEAK_H.test(t)))) {
+      item = cell.c;
+      itemWeak = ITEM_WEAK_H.test(t);
+    } else if (spec === undefined && SPEC_H.test(t)) spec = cell.c;
     else if (unit === undefined && UNIT_H.test(t)) unit = cell.c;
     else if (qty === undefined && QTY_H.test(t)) qty = cell.c;
   }
@@ -168,7 +227,8 @@ function completeMapping(m: Mapping, header: GridRow, next: GridRow | undefined,
 export function parseNumber(text: string | undefined): number | null {
   if (!text) return null;
   const t = text.replace(/[,\s원]/g, "");
-  if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
+  // 엑셀이 소수를 "5.4999999999999997E-3"처럼 지수로 저장한 값도 숫자로 읽는다.
+  if (!/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(t)) return null;
   const n = Number(t);
   return Number.isFinite(n) ? n : null;
 }
@@ -254,9 +314,15 @@ function mapGrid(grid: Grid): DocRow[] {
     }
     base.dt = curDt;
     const ilwi = curDt === "ilwi";
-    const header = headerOf(row);
+    let headerRow = row;
+    let header = headerOf(row);
+    if (!header && row.groups) {
+      headerRow = mergeSpreadHeader(row);
+      header = headerOf(headerRow);
+    }
     if (header) {
-      mapping = completeMapping(header, row, grid.rows[i + 1], Boolean(grid.approx));
+      const next = grid.rows[i + 1];
+      mapping = completeMapping(header, headerRow, next && headerRow !== row ? mergeSpreadHeader(next) : next, Boolean(grid.approx));
       base.hd = 1;
       out.push(base);
       continue;
@@ -279,6 +345,14 @@ function mapGrid(grid: Grid): DocRow[] {
         if (unit) base.unit = unit.slice(0, 20);
         const qtyText = cells.get("qty")?.[0];
         base.qty = parseNumber(qtyText);
+        if (base.qty === null && qtyText) {
+          // 수량과 단위를 한 칸에 적은 표("1,250㎡")
+          const joined = /^([\d,]+(?:\.\d+)?)\s*([^\d\s].{0,4})$/.exec(qtyText.trim());
+          if (joined && UNIT_LIKE.test(joined[2]!.trim())) {
+            base.qty = parseNumber(joined[1]);
+            base.unit ??= joined[2]!.trim();
+          }
+        }
         const money = (cells.get("money") ?? []).map(parseNumber).filter((n): n is number => n !== null);
         base.amt = money.length ? Math.max(...money) : null;
         if (SUM_ITEM.test(compact(item)) || /소\s*계|합\s*계/.test(item)) base.sum = 1;
@@ -323,16 +397,16 @@ async function unzipText(archive: unzipper.CentralDirectory, entryPath: string):
 
 async function xlsxGrids(filePath: string, f: string, fileType: DocType): Promise<Grid[]> {
   const archive = await unzipper.Open.file(filePath);
-  const sharedXml = await unzipText(archive, "xl/sharedStrings.xml");
-  const shared = [...sharedXml.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map((m) => (m[1] === undefined ? "" : stripXml(m[1])));
-  const relsXml = await unzipText(archive, "xl/_rels/workbook.xml.rels");
+  const sharedXml = unprefixOoxml(await unzipText(archive, "xl/sharedStrings.xml"));
+  const shared = [...sharedXml.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map((m) => (m[1] === undefined ? "" : sharedStringText(m[1])));
+  const relsXml = unprefixOoxml(await unzipText(archive, "xl/_rels/workbook.xml.rels"));
   const ridTarget = new Map<string, string>();
   for (const rel of relsXml.matchAll(/<Relationship\b([^>]*)\/>/g)) {
     const id = /\bId="([^"]+)"/.exec(rel[1]!)?.[1];
     const target = /\bTarget="([^"]+)"/.exec(rel[1]!)?.[1];
     if (id && target) ridTarget.set(id, target);
   }
-  const workbookXml = await unzipText(archive, "xl/workbook.xml");
+  const workbookXml = unprefixOoxml(await unzipText(archive, "xl/workbook.xml"));
   const sheets: { name: string; entry: string; hidden: boolean }[] = [];
   for (const tag of workbookXml.matchAll(/<sheet\b([^>]*)\/>/g)) {
     const attrs = tag[1]!;
@@ -351,7 +425,7 @@ async function xlsxGrids(filePath: string, f: string, fileType: DocType): Promis
   }
   const grids: Grid[] = [];
   for (const sheet of sheets) {
-    const xml = await unzipText(archive, sheet.entry);
+    const xml = unprefixOoxml(await unzipText(archive, sheet.entry));
     if (!xml) continue;
     const hiddenCols = new Set<number>();
     for (const col of xml.matchAll(/<col\b([^>]*)\/>/g)) {
@@ -396,7 +470,15 @@ async function xlsGrids(filePath: string, f: string, fileType: DocType): Promise
     maxBuffer: 128 * 1024 * 1024,
     encoding: "utf8",
   });
-  const data = JSON.parse(stdout) as { name: string; hidden: boolean; hiddenCols: number[]; rows: { r: number; hidden: boolean; cells: [number, string][] }[] }[];
+  return sheetJsonGrids(JSON.parse(stdout) as SheetRowsJson[], f, fileType);
+}
+
+// ---------- XLSB(파이썬 pyxlsb) ----------
+async function xlsbGrids(filePath: string, f: string, fileType: DocType): Promise<Grid[]> {
+  return sheetJsonGrids(await readXlsbRows(filePath), f, fileType);
+}
+
+function sheetJsonGrids(data: SheetRowsJson[], f: string, fileType: DocType): Grid[] {
   return data.map((s) => {
     const hc = new Set(s.hiddenCols);
     const rows: GridRow[] = s.rows.map((x) => ({ r: x.r, hidden: x.hidden, cells: x.cells.map(([c, text]) => ({ c, text, hidden: hc.has(c) || undefined })) }));
@@ -414,6 +496,10 @@ async function pdfGrids(filePath: string, f: string, fileType: DocType): Promise
   } finally {
     await rm(target, { force: true });
   }
+  return pdfTextGrids(text, f, fileType);
+}
+
+function pdfTextGrids(text: string, f: string, fileType: DocType): Grid[] {
   const rows: GridRow[] = [];
   let n = 0;
   text.split("\f").forEach((pageText, pageIndex) => {
@@ -495,13 +581,18 @@ export function isJunkEntry(name: string): boolean {
 /** 파일 하나를 행 목록으로. displayName은 압축 안 경로 또는 첨부 이름(문서 종류 판정에 씀). */
 export async function fileRows(filePath: string, displayName: string): Promise<DocRow[]> {
   if (isJunkEntry(displayName)) return [];
-  const ext = path.extname(displayName || filePath).toLowerCase();
-  const fileType = docTypeOf(displayName) ?? "other";
+  // 압축 안 파일은 첨부 이름이 "….zip"으로 넘어올 수 있다. 실제 파일 확장자를 먼저 본다(2026-12-30: 이름만
+  // 보고 .zip으로 판단해, 압축 안의 내역서는 표를 한 번도 읽지 않고 전부 빈 결과로 처리하고 있었다).
+  const ext = (path.extname(filePath) || path.extname(displayName)).toLowerCase();
+  const own = fileTypeOf(path.basename(filePath));
+  const fileType = own !== "other" ? own : fileTypeOf(displayName);
   const kind = await sniff(filePath);
+  const workbook = kind === "zip" && ext !== ".docx" ? await zipWorkbookKind(filePath) : null;
   let grids: Grid[] = [];
   if (kind === "pdf") grids = await pdfGrids(filePath, displayName, fileType);
-  else if (kind === "ole" && ext === ".xls") grids = await xlsGrids(filePath, displayName, fileType);
-  else if (kind === "zip" && [".xlsx", ".xlsm"].includes(ext)) grids = await xlsxGrids(filePath, displayName, fileType);
+  else if (kind === "ole" && ext !== ".doc" && (await isLegacyWorkbook(filePath))) grids = await xlsGrids(filePath, displayName, fileType);
+  else if (workbook === "xlsx") grids = await xlsxGrids(filePath, displayName, fileType);
+  else if (workbook === "xlsb") grids = await xlsbGrids(filePath, displayName, fileType);
   else if (kind === "zip" && ext === ".docx") grids = await xmlTableGrids(filePath, displayName, fileType, /^word\/document\.xml$/i, "w:tr", "w:tc");
   else if (kind === "zip" && ext === ".zip") grids = [];
   else if (kind === "zip") grids = await xmlTableGrids(filePath, displayName, fileType, /^(?:Contents|contents)\/section\d+\.xml$/, "hp:tr", "hp:tc");

@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # xlrd     - scripts/extract-xls.py (레거시 .xls)
 # olefile  - scripts/extract-hwp.py (HWP 5.0 OLE 본문 추출)
-RUN pip install --no-cache-dir --break-system-packages xlrd olefile
+RUN pip install --no-cache-dir --break-system-packages xlrd olefile pyxlsb
 
 COPY . .
 

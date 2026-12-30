@@ -1,0 +1,133 @@
+// 누락분 다시 검색(2026-12-30, 일회성).
+//
+// 2026-11-17에 수량 판정을 "표 머리행으로 읽기"로 바꾼 뒤, 표 양식·파일 형식에 따라 내역서의 부직포를 놓치고
+// 있었다. 고친 코드로 그 기간(낙찰일 11/17~12/29)을 다시 확인한다. 전체를 다시 받으면 하루치에 30분 넘게
+// 걸리므로, 놓쳤을 가능성이 있는 공고만 본다:
+//   ① 내역서에서 키워드 글자가 나와 파일을 저장해 둔 공고(SCAN_ROOT/<공고번호>)
+//   ② 예전에 못 읽던 형식(.xls·.cell·.xlsb·.zip, 이름만으로 내역서인지 모르는 엑셀)이 첨부된 공고
+// 메일은 보내지 않고 결과 목록과 실행 기록("기간 지정")에만 남긴다. 주 단위로 나눠 돌고, 끝난 구간은 DB에
+// 적어 두어 서버가 다시 떠도 이어서 하며, 한 번 끝나면 다시 돌지 않는다.
+import path from "node:path";
+import { readdir } from "node:fs/promises";
+import { adminUsersTable, db, pool } from "@workspace/db";
+import { collectAttachments } from "./bid-processing";
+import { isSpreadsheetName, looksLikeBoqName } from "./boq-check";
+import { createPendingScanRun, executeScanRun, ScanAlreadyRunningError } from "./daily-scan";
+import { logger } from "./logger";
+import { SCAN_ROOT } from "./scan-storage";
+import { takeScanIssues } from "./scan-issues";
+
+const JOB_NAME = "missed-boq-2026-12-30";
+const PERIODS: { start: string; end: string }[] = [
+  { start: "2026-12-23", end: "2026-12-29" },
+  { start: "2026-12-16", end: "2026-12-22" },
+  { start: "2026-12-09", end: "2026-12-15" },
+  { start: "2026-12-02", end: "2026-12-08" },
+  { start: "2026-11-25", end: "2026-12-01" },
+  { start: "2026-11-17", end: "2026-11-24" },
+];
+const RETRY_WAIT_MS = 10 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
+
+/** 매일 07시 자동 검색과 겹치면 자동 검색이 건너뛰어지므로, 04~10시(KST)에는 새 구간을 시작하지 않는다. */
+export function isDailyScanWindow(now: Date = new Date()): boolean {
+  const kstHour = (now.getUTCHours() + 9) % 24;
+  return kstHour >= 4 && kstHour < 10;
+}
+
+const FORMERLY_UNREAD_EXT = new Set([".xls", ".cell", ".xlsb", ".zip"]);
+/** 예전 코드가 못 읽었거나 내역서로 못 알아봤을 첨부인가. */
+export function wasLikelyUnread(attachmentName: string): boolean {
+  const ext = path.extname(attachmentName).toLowerCase();
+  if (FORMERLY_UNREAD_EXT.has(ext) || attachmentName.includes("..")) return true;
+  return isSpreadsheetName(attachmentName) && !looksLikeBoqName(attachmentName);
+}
+
+async function finishedSteps(): Promise<Set<string>> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS one_off_job_steps (
+      job TEXT NOT NULL,
+      step TEXT NOT NULL,
+      result JSONB,
+      finished_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (job, step)
+    )
+  `);
+  const { rows } = await pool.query<{ step: string }>("SELECT step FROM one_off_job_steps WHERE job = $1", [JOB_NAME]);
+  return new Set(rows.map((row) => row.step));
+}
+
+async function markFinished(step: string, result: unknown): Promise<void> {
+  await pool.query(
+    "INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, $2, $3) ON CONFLICT (job, step) DO NOTHING",
+    [JOB_NAME, step, JSON.stringify(result)],
+  );
+}
+
+export async function runMissedRecheck(): Promise<void> {
+  const finished = await finishedSteps();
+  const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
+  const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
+    .filter((step) => !finished.has(step.key));
+  if (steps.length === 0) return;
+
+  const savedNotices = new Set(await readdir(SCAN_ROOT).catch(() => [] as string[]));
+  // 낙찰 목록은 구간·계정이 겹쳐 쓰므로 한 번만 받는다(공공데이터 호출량 절약).
+  const awardCache = new Map<string, Record<string, unknown>[]>();
+  logger.info({ steps: steps.length, savedNotices: savedNotices.size }, "누락분 다시 검색 시작");
+  let added = 0;
+  for (const step of steps) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      while (isDailyScanWindow()) await sleep(RETRY_WAIT_MS);
+      let run;
+      try {
+        run = await createPendingScanRun("manual", step.adminId, step.period);
+      } catch (error) {
+        if (!(error instanceof ScanAlreadyRunningError)) throw error;
+        // 사람이 돌린 검색이 먼저다. 끝날 때까지 기다린다(시도 횟수에 넣지 않음).
+        await sleep(RETRY_WAIT_MS);
+        attempt -= 1;
+        continue;
+      }
+      const done = await executeScanRun(run, {
+        recheck: {
+          awardCache,
+          shouldCheck: (noticeNumber, detail) =>
+            savedNotices.has(noticeNumber) || collectAttachments(detail).some((attachment) => wasLikelyUnread(attachment.name)),
+        },
+      });
+      const issues = takeScanIssues(run.id);
+      const result = {
+        runId: run.id,
+        status: done.status,
+        matchesFound: done.matchesFound,
+        unread: issues.filter((issue) => issue.kind === "unread").length,
+        small: issues.filter((issue) => issue.kind === "small").length,
+        excluded: issues.filter((issue) => issue.kind === "excluded").length,
+      };
+      logger.info({ step: step.key, attempt, ...result }, "누락분 다시 검색: 구간 끝");
+      if (done.status === "cancelled") {
+        // 화면에서 중지한 것은 "하지 말라"는 뜻이다. 남은 구간까지 끝난 것으로 적어 다시 시작하지 않는다.
+        for (const rest of steps) await markFinished(rest.key, { status: "cancelled" });
+        logger.info("누락분 다시 검색: 사용자가 중지해 남은 구간도 하지 않음");
+        return;
+      }
+      if (done.status === "completed") {
+        added += done.matchesFound;
+        await markFinished(step.key, result);
+        break;
+      }
+      if (attempt < MAX_ATTEMPTS) await sleep(RETRY_WAIT_MS);
+    }
+  }
+  logger.info({ added }, "누락분 다시 검색 완료");
+}
+
+/** 서버가 요청을 받기 시작한 뒤 뒤에서 돈다. 실패해도 서버와 매일 검색에는 영향이 없다. */
+export function startMissedRecheck(): void {
+  setTimeout(() => {
+    runMissedRecheck().catch((error) => logger.error({ err: error }, "누락분 다시 검색 실패"));
+  }, 60_000).unref();
+}

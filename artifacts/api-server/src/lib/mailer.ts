@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import nodemailer from "nodemailer";
 import { logger } from "./logger";
+import type { ScanIssue } from "./scan-issues";
 
 // 요구사항(2026-09-12 사용자 요청: "설정에서 매일 검색 결과를 이메일로 자동
 // 전송될 수 있는 주소를 넣는곳을 만들어줘... 만약 검색 결과가 있으면 해당
@@ -83,6 +84,8 @@ export interface ScanResultEmailParams {
   dateLabel: string;
   matches: ScanResultEmailMatch[];
   attachments: ScanResultEmailAttachment[];
+  /** 못 읽은 내역서, 키워드가 있지만 뺀 공고(표 아래에 이유와 함께 적는다). */
+  issues?: ScanIssue[];
 }
 
 function escapeHtml(value: string): string {
@@ -100,6 +103,26 @@ const TABLE_HEADERS = ["현장명(공고명)", "발주기관", "낙찰자", "매
 // 나왔는지만 표현해줘"): 호출부(daily-scan.ts)가 이제 매칭을 공고 단위로
 // 묶어서 넘기므로(매칭키워드 칸에 "외N건" 포함), 여기 params.matches는
 // "매칭 건수"가 아니라 "공고 건수"다 — 안내 문구도 그에 맞춘다.
+// 2026-12-30: 결과 표에 안 나온 것도 이유와 함께 알린다. 못 읽은 내역서(사람이 확인해야 함)와,
+// 내역서에 키워드가 있지만 규칙에 따라 뺀 공고(1,000㎡ 이하 등)를 표 아래에 적는다.
+const MAX_ISSUE_LINES = 30;
+function buildIssueSection(issues: ScanIssue[] = []): string {
+  const section = (title: string, list: ScanIssue[]) => {
+    if (list.length === 0) return "";
+    const lines = list
+      .slice(0, MAX_ISSUE_LINES)
+      .map((issue) => `${escapeHtml(issue.noticeName)} (${escapeHtml(issue.noticeNumber)}) · ${escapeHtml(issue.fileName)} · ${escapeHtml(issue.reason)}`)
+      .join("<br>");
+    const more = list.length > MAX_ISSUE_LINES ? `<br>외 ${list.length - MAX_ISSUE_LINES}건` : "";
+    return `<p style="margin-top:14px;font-size:13px;"><b>${title} ${list.length}건</b><br>${lines}${more}</p>`;
+  };
+  return (
+    section("못 읽은 내역서(직접 확인 필요)", issues.filter((issue) => issue.kind === "unread")) +
+    section("내역서에 키워드가 있지만 1,000㎡ 이하라 뺀 공고", issues.filter((issue) => issue.kind === "small")) +
+    section("내역서에 키워드가 있지만 소요량이 아니라 뺀 공고", issues.filter((issue) => issue.kind === "excluded"))
+  );
+}
+
 function buildHtml(params: ScanResultEmailParams, skipped: string[] = []): string {
   const rows = params.matches
     .map((match) => {
@@ -128,6 +151,7 @@ function buildHtml(params: ScanResultEmailParams, skipped: string[] = []): strin
       </table>
       ${params.attachments.length > 0 ? `<p style="margin-top:12px;">첨부파일 ${params.attachments.length}건을 함께 보냅니다.</p>` : ""}
       ${skipped.length > 0 ? `<p style="margin-top:8px;color:#a15c00;">메일 용량 제한(25MB)으로 아래 ${skipped.length}개 파일은 첨부하지 못했습니다. 사이트에서 내려받아 주세요.<br>${skipped.map(escapeHtml).join("<br>")}</p>` : ""}
+      ${buildIssueSection(params.issues)}
       <p style="margin-top:16px;color:#777;font-size:12px;">이 메일은 나라장터 공고 검색 시스템에서 자동 발송되었습니다. 받는 주소는 설정 화면에서 추가/삭제할 수 있습니다.</p>
     </div>`;
 }

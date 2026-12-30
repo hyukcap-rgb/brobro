@@ -792,9 +792,29 @@ export function sanitizeName(value: string, fallback = "attachment"): string {
   const cleaned = decoded
     .normalize("NFC")
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
-    .replace(/\.\.+/g, "_")
+    // 점이 겹친 이름("물량내역서..xlsx")은 점 하나로 줄인다. 예전에는 "_"로 바꿔 확장자가 사라졌고("…_xlsx"),
+    // 엑셀인 줄 몰라 그 내역서를 통째로 못 읽었다(2026-12-30).
+    .replace(/\.\.+/g, ".")
     .trim();
-  return cleaned.slice(0, 180) || fallback;
+  if (!cleaned || cleaned === ".") return fallback;
+  return shortenFileName(cleaned);
+}
+
+// 파일 시스템의 이름 상한은 글자 수가 아니라 255바이트다(한글 1자 = 3바이트). 확장자는 남기고 앞쪽만 자른다.
+const MAX_FILE_NAME_BYTES = 200;
+export function shortenFileName(name: string, maxBytes = MAX_FILE_NAME_BYTES): string {
+  if (Buffer.byteLength(name) <= maxBytes) return name;
+  const rawExt = path.extname(name);
+  const ext = Buffer.byteLength(rawExt) <= 10 ? rawExt : "";
+  const room = maxBytes - Buffer.byteLength(ext);
+  let stem = "";
+  let used = 0;
+  for (const ch of name.slice(0, name.length - ext.length)) {
+    used += Buffer.byteLength(ch);
+    if (used > room) break;
+    stem += ch;
+  }
+  return `${stem.trim()}${ext}`;
 }
 
 export function formatServiceKey(key: string): string {
@@ -1757,6 +1777,20 @@ export async function downloadAttachment(
 }
 
 
+// 국내에서 만든 ZIP은 파일 이름을 CP949로 저장하는 경우가 많다. unzipper는 이름을 늘 UTF-8로 풀어서 한글이
+// 전부 깨졌고(글자마다 3바이트 "�"), 그 결과 ① "내역서"인지 알 수 없거나 ② 이름이 255바이트를 넘어
+// 압축 전체가 실패했다(2026-12-30: ENAMETOOLONG). UTF-8로 온전히 풀리면 그대로, 아니면 CP949로 읽는다.
+const ZIP_NAME_UTF8 = new TextDecoder("utf-8", { fatal: true });
+const ZIP_NAME_CP949 = new TextDecoder("euc-kr", { fatal: false });
+export function decodeZipEntryName(entry: { path: string; pathBuffer?: Buffer }): string {
+  if (!entry.pathBuffer) return entry.path;
+  try {
+    return ZIP_NAME_UTF8.decode(entry.pathBuffer);
+  } catch {
+    return ZIP_NAME_CP949.decode(entry.pathBuffer);
+  }
+}
+
 async function extractZip(zipPath: string): Promise<string | null> {
   const archive = await unzipper.Open.file(zipPath);
   if (archive.files.length > 10_000) throw new Error("ZIP 항목 수가 안전 제한(10,000개)을 초과했습니다.");
@@ -1771,15 +1805,22 @@ async function extractZip(zipPath: string): Promise<string | null> {
   await rm(target, { recursive: true, force: true });
   await mkdir(target, { recursive: true });
   const targetRoot = `${path.resolve(target)}${path.sep}`;
+  const usedNames = new Set<string>();
+  let failedEntries = 0;
+  let lastFailure: unknown;
   for (const entry of archive.files) {
-    const normalized = entry.path.replaceAll("\\", "/");
+    const normalized = decodeZipEntryName(entry as { path: string; pathBuffer?: Buffer })
+      .replaceAll("\\", "/")
+      .split("/")
+      .map((part) => (part === "." || part === ".." ? part : shortenFileName(part.replace(/[\u0000-\u001f]/g, "_"))))
+      .join("/");
     if (
       path.posix.isAbsolute(normalized) ||
       normalized.split("/").some((part) => part === "..")
     ) {
       throw new Error(`안전하지 않은 ZIP 경로입니다: ${entry.path}`);
     }
-    const destination = path.resolve(target, normalized);
+    let destination = path.resolve(target, normalized);
     if (destination !== path.resolve(target) && !destination.startsWith(targetRoot)) {
       throw new Error(`ZIP 경로가 대상 폴더를 벗어납니다: ${entry.path}`);
     }
@@ -1787,9 +1828,30 @@ async function extractZip(zipPath: string): Promise<string | null> {
       await mkdir(destination, { recursive: true });
       continue;
     }
-    await mkdir(path.dirname(destination), { recursive: true });
-    await pipeline(entry.stream(), createWriteStream(destination));
+    // 이름을 줄이다 같은 이름이 되면 번호를 붙인다(앞 파일을 덮어써 내역서를 잃지 않게).
+    if (usedNames.has(destination)) {
+      const ext = path.extname(destination);
+      const stem = destination.slice(0, destination.length - ext.length);
+      let n = 2;
+      while (usedNames.has(`${stem}(${n})${ext}`)) n += 1;
+      destination = `${stem}(${n})${ext}`;
+    }
+    usedNames.add(destination);
+    // 항목 하나가 깨졌다고 압축 안의 멀쩡한 내역서까지 버리지 않는다.
+    try {
+      await mkdir(path.dirname(destination), { recursive: true });
+      await pipeline(entry.stream(), createWriteStream(destination));
+    } catch (error) {
+      failedEntries += 1;
+      lastFailure = error;
+      await rm(destination, { force: true }).catch(() => undefined);
+      logger.warn(
+        { zip: path.basename(zipPath), entry: path.basename(destination), err: error },
+        "ZIP 안 파일 하나를 풀지 못해 그 파일만 건너뜀",
+      );
+    }
   }
+  if (failedEntries > 0 && usedNames.size === failedEntries) throw lastFailure;
   return target;
 }
 
@@ -1843,7 +1905,11 @@ export function searchSegments(segments: ExtractedSegment[], keywords: readonly 
     .filter(({ lower }) => lower.length > 0);
   for (const segment of segments) {
     const lowerSegmentText = normalizeForMatch(segment.text);
-    const found = lowerKeywords.filter(({ lower }) => lowerSegmentText.includes(lower));
+    // "부 직 포"처럼 글자를 벌려 쓴 칸도 찾는다(짧은 칸만 — 긴 문장은 우연히 이어질 수 있다).
+    const squashed = lowerSegmentText.length <= 60 ? lowerSegmentText.replace(/ /g, "") : null;
+    const found = lowerKeywords.filter(
+      ({ lower }) => lowerSegmentText.includes(lower) || (squashed !== null && squashed.includes(lower.replace(/ /g, ""))),
+    );
     const foundKeywords = found.map(({ keyword }) => keyword);
     if (!foundKeywords.length) continue;
     // 위치는 원문 기준으로 찾는다(정리 과정에서 길이가 바뀔 수 있으므로 못 찾으면 0).

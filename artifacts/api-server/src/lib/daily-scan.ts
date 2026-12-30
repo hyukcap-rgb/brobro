@@ -33,10 +33,10 @@ import { buildMatchesXlsx, groupMatchesByNotice, listAwardedMatchesForRun } from
 import { sendScanResultEmail, type ScanResultEmailAttachment } from "./mailer";
 import { logger } from "./logger";
 import { extractConstructionPeriod, extractConstructionPeriodFromDetail } from "./construction-period";
-import { classifyDocument, dropUnitPriceSections, qualifyStructuredRow, summarizeNeed, type QualifiedRow } from "./need-qualifier";
-import { fileRows, type DocRow } from "./doc-rows";
-import { confirmedRows } from "./keyword-evidence";
-import { normalizeForMatch } from "./keyword-text";
+import { summarizeNeed, type QualifiedRow } from "./need-qualifier";
+import type { DocRow } from "./doc-rows";
+import { checkBoqFile, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type SearchMatch } from "./boq-check";
+import { addScanIssue, clearScanIssues, describeIssuesForRun, takeScanIssues, type ScanIssue } from "./scan-issues";
 
 // 요구사항(2026-09-28 사용자 요청: "이메일로 보내는것도 수량기준으로 정렬해서
 // 보내줘"): matches.tsx 화면의 기본 정렬을 수량 내림차순으로 바꾼 것과 같은
@@ -46,54 +46,6 @@ import { normalizeForMatch } from "./keyword-text";
 // (matches.tsx의 parseQuantityForSort)와 동일한 규칙이지만, 패키지가 달라
 // 공유 유틸 없이 각자 구현했다(2026-09-24 groupMatchesByNotice 관련 주석
 // 참고 — 같은 이유). 수량이 없는 매칭은 항상 맨 뒤로 보낸다.
-type SearchMatch = ReturnType<typeof searchSegments>[number];
-
-// 첨부파일 하나를 표 구조로 읽어 키워드별 "수량 확인된" 행을 소요량 후보로 만든다.
-// 각 행에는 화면·연락처 추출에 쓰던 기존 매칭(주변 글)을 품명이 같은 것으로 짝지어 붙인다.
-const STRUCTURED_MAX_BYTES = 40 * 1024 * 1024;
-async function structuredNeedsForFile(
-  filePath: string,
-  attachmentName: string,
-  keywords: readonly string[],
-  matches: SearchMatch[],
-  noticeNumber: string,
-): Promise<{ match: SearchMatch; need: QualifiedRow; matchedKeyword: string; row: DocRow }[]> {
-  if (matches.length === 0) return [];
-  let rows: DocRow[];
-  try {
-    const size = (await stat(filePath)).size;
-    if (size > STRUCTURED_MAX_BYTES) {
-      logger.warn({ noticeNumber, fileName: attachmentName, size }, "일별 스캔[소요량]: 파일이 커서 표 구조 읽기 생략");
-      return [];
-    }
-    rows = await fileRows(filePath, attachmentName || path.basename(filePath));
-  } catch (error) {
-    logger.warn(
-      { noticeNumber, fileName: attachmentName, err: error instanceof Error ? error.message : String(error) },
-      "일별 스캔[소요량]: 표 구조 읽기 실패",
-    );
-    return [];
-  }
-  const squash = (text: string) => normalizeForMatch(text).replace(/\s+/g, "");
-  const out: { match: SearchMatch; need: QualifiedRow; matchedKeyword: string; row: DocRow }[] = [];
-  for (const keyword of keywords) {
-    for (const row of confirmedRows(rows, keyword)) {
-      const need = qualifyStructuredRow(row);
-      if (!need.ok) {
-        logger.debug({ noticeNumber, reason: need.reason, item: row.item, qty: row.qty }, "일별 스캔[소요량]: 표 행 판정 탈락");
-        continue;
-      }
-      const item = squash(row.item ?? "");
-      const match =
-        matches.find((m) => item && squash(m.originalText).includes(item) && m.foundKeywords.includes(keyword)) ??
-        matches.find((m) => m.foundKeywords.includes(keyword)) ??
-        matches[0];
-      out.push({ match, need, matchedKeyword: keyword, row });
-    }
-  }
-  return out;
-}
-
 function parseQuantityForSort(quantityText: string | null | undefined): number {
   if (!quantityText) return -Infinity;
   const match = quantityText.replace(/,/g, "").match(/[\d.]+/);
@@ -715,6 +667,14 @@ export async function createPendingScanRun(
   return run;
 }
 
+export interface ScanOptions {
+  /** 누락분 다시 검색(missed-recheck.ts): 이 조건에 맞는 공고만 첨부를 다시 읽는다. "사용자지정"·LH는 건너뛴다. */
+  recheck?: {
+    shouldCheck: (noticeNumber: string, detail: Record<string, unknown>) => boolean;
+    awardCache: Map<string, Record<string, unknown>[]>;
+  };
+}
+
 // 요구사항(2026-09-11 사용자 재지적: "입찰,개찰,낙찰 3가지를 정확히 구분해야
 // 한다 — 자동검색이든 기간 지정 재검색이든 모든 검색의 기준은 낙찰일이다.
 // 낙찰이 안 된 건에서 키워드를 검색할 필요 없다. 낙찰 된 건 >> 키워드가
@@ -725,7 +685,7 @@ export async function createPendingScanRun(
 // confirmedAwards 필터). 자동 스캔(매일 07시)·"지금 실행"·"기간 지정 재검색"
 // 전부 이 하나의 로직(executeScanRun)을 공유하므로 기준이 항상 낙찰일로
 // 통일된다 — 더 이상 흐름별로 구분할 필요가 없다.
-export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
+export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {}): Promise<DailyScanRun> {
   // 요구사항(2026-09-18 사용자 요청: "admin 과 msjbro 는 별도의 독립적인 id
   // 야... 두 아이디로 입력은 서로 영향을 미치지 않아"): 이 실행이 어느 계정
   // 소유인지는 run.adminUserId(createPendingScanRun에서 이미 못박음)로 정해져
@@ -770,7 +730,11 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
     // 또는 내역서 행 구조가 아니라서(문장, 1식, 치수만 등) 리드에서 뺀 건수.
     needRejectedNonBoqFile: 0,
     needRejectedRow: 0,
+    // 2026-12-30: 내역서에 키워드가 있는데 수량 칸을 못 읽어 "수량 확인 필요"로 남긴 건수 / 못 읽은 내역서 수.
+    needUndecided: 0,
+    unreadBoqFiles: 0,
   };
+  clearScanIssues(run.id);
 
   // 같은 낙찰자가 여러 건 매칭되면(같은 공고의 여러 첨부파일, 또는 여러 공고를
   // 함께 낙찰) 네이버 API를 그때마다 새로 호출하지 않도록 낙찰자 이름 기준으로
@@ -800,10 +764,18 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
       for (const date of fetchDates) {
         throwIfCancelled(run.id);
         try {
-          awardItems.push(...(await fetchAwardsForDate(date, source)));
+          const cacheKey = `${source}|${date.key}`;
+          let items = options.recheck?.awardCache.get(cacheKey);
+          if (!items) {
+            items = await fetchAwardsForDate(date, source);
+            options.recheck?.awardCache.set(cacheKey, items);
+          }
+          awardItems.push(...items);
         } catch (error) {
           // 업무구분 하나가 실패해도 나머지(예: 공사)는 계속 진행한다.
           logger.warn({ err: error, source, date: date.key }, "일별 스캔: 낙찰 목록 조회 실패");
+          // 누락분 다시 검색은 한 번뿐이므로, 목록을 못 받은 채 "끝남"으로 적지 않게 실패로 돌려 다시 하게 한다.
+          if (options.recheck) throw error;
         }
       }
       // 요구사항: 낙찰자가 확정되어 있고(bidwinnrNm), 그 낙찰일(fnlSucsfDate)이
@@ -891,6 +863,15 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
         // surroundingText에만 남겨 추적용으로 보존), 첨부파일 내용은 검색하지
         // 않지만(제목만으로 이미 매칭 확정) 해당 공고의 첨부파일은 전부 내려받아
         // 1차 매칭과 동일하게 보관/열람/메일 첨부가 되게 한다.
+        if (options.recheck && !options.recheck.shouldCheck(noticeNumber, detail)) continue;
+        const reportIssue = (kind: ScanIssue["kind"], fileName: string, reason: string) =>
+          addScanIssue(run.id, {
+            kind,
+            noticeNumber,
+            noticeName: String(detail?.bidNtceNm ?? "").trim() || noticeNumber,
+            fileName,
+            reason,
+          });
         let primaryMatchedAny = false;
         primaryPipeline: {
         // 요구사항 3: 공사 규모 필터 (최종 확인). budgetAmount(예산)는 화면/엑셀에
@@ -971,11 +952,10 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
         // 여기 모아뒀다가, 첨부파일을 전부 훑은 뒤에 한 번에 개수/수량을 보고
         // DB에 넣을지 말지 정한다(아래 attachments 루프 끝 참고). 그 전까지는
         // DB에 바로 넣지 않는다.
+        // need가 null이면 수량 칸을 못 읽은 "수량 확인 필요" 행이다.
         const pendingInserts: {
           values: InsertAwardedMatch;
-          quantityValue: number | null;
-          unit: string | null;
-          need: QualifiedRow;
+          need: QualifiedRow | null;
         }[] = [];
 
         // 요구사항(2026-09-18 사용자 요청: "주소는 현장주소를 1번으로 하고
@@ -1006,6 +986,10 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
               downloadedPath = download.value;
             } catch (error) {
               logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: 첨부파일 다운로드 실패");
+              if (shouldReportUnread(attachment.name)) {
+                funnel.unreadBoqFiles += 1;
+                reportIssue("unread", attachment.name, "내려받지 못함");
+              }
               continue;
             }
 
@@ -1015,6 +999,8 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
                 searchRoots = await extractZipRecursively(downloadedPath);
               } catch (error) {
                 logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: ZIP 압축 해제 실패");
+                funnel.unreadBoqFiles += 1;
+                reportIssue("unread", attachment.name, "압축을 풀지 못함");
                 continue;
               }
             }
@@ -1033,6 +1019,10 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
                   { err: error, noticeNumber, fileName: path.basename(searchablePath), ext: path.extname(searchablePath) },
                   "일별 스캔[진단]: 첨부파일 텍스트 추출 실패",
                 );
+                if (shouldReportUnread(attachment.name, path.basename(searchablePath))) {
+                  funnel.unreadBoqFiles += 1;
+                  reportIssue("unread", path.basename(searchablePath), "파일을 열지 못함");
+                }
                 continue;
               }
 
@@ -1077,19 +1067,29 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
               // 요구사항 4: 설정된 키워드(=선택한 품목, 기본 "부직포")가 있는 공고만.
               // 2026-11-04 소요량 판정(need-qualifier.ts): 수량 근거는 내역서뿐이다.
               // 시방서·공고문 등은 본문 누적(현장주소·공사기간 추출용)만 하고 매칭은 하지 않는다.
-              const docKind = classifyDocument(
-                [attachment.name, path.basename(searchablePath)],
-                segments.map((segment) => segment.itemContext ?? segment.text),
-              );
-              // 내역서 안의 일위대가표(단위당 소요량) 구간은 총 소요량이 아니므로 뺀다.
-              const matches = searchSegments(
-                docKind === "boq" ? dropUnitPriceSections(segments) : segments,
-                settings.matchKeywords,
-              );
-              if (matches.length > 0 && docKind !== "boq") {
+              // 판정은 boq-check.ts 한 곳에서 하고, 회귀 테스트도 같은 코드를 쓴다(2026-12-30).
+              const check = await checkBoqFile(searchablePath, attachment.name, segments, settings.matchKeywords);
+              const matches = check.matches;
+              if (check.unreadReason) {
+                funnel.unreadBoqFiles += 1;
+                reportIssue("unread", path.basename(searchablePath), check.unreadReason);
+                logger.warn(
+                  { noticeNumber, fileName: path.basename(searchablePath), reason: check.unreadReason },
+                  "일별 스캔[소요량]: 내역서로 보이는 파일을 읽지 못함",
+                );
+              }
+              if (check.excludedReason) {
+                funnel.needRejectedRow += matches.length;
+                reportIssue("excluded", path.basename(searchablePath), check.excludedReason);
+                logger.info(
+                  { noticeNumber, fileName: path.basename(searchablePath), matchCount: matches.length, reason: check.excludedReason },
+                  "일별 스캔[소요량]: 내역서에 키워드가 있지만 이유가 있어 제외",
+                );
+              }
+              if (matches.length > 0 && check.docKind !== "boq") {
                 funnel.needRejectedNonBoqFile += 1;
                 logger.info(
-                  { noticeNumber, fileName: path.basename(searchablePath), docKind, matchCount: matches.length },
+                  { noticeNumber, fileName: path.basename(searchablePath), docKind: check.docKind, matchCount: matches.length },
                   "일별 스캔[소요량]: 내역서가 아닌 문서의 키워드 언급이라 제외",
                 );
                 continue;
@@ -1118,29 +1118,25 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
               // 머리행(품명·규격·단위·수량)으로 칸을 정해 읽고(doc-rows.ts, narafile과 같은 방식),
               // "품명 칸에 키워드 + 수량 칸 숫자 > 0"인 행만 소요량 근거로 쓴다. 머리행을 못 찾은
               // 문서는 수량을 짐작하지 않고 리드에서 뺀다(로그로 남김).
-              const structuredEntries = await structuredNeedsForFile(
-                searchablePath,
-                attachment.name,
-                settings.matchKeywords,
-                matches,
-                noticeNumber,
-              );
-              if (structuredEntries.length === 0) {
-                funnel.needRejectedRow += matches.length;
-                logger.info(
-                  { noticeNumber, fileName: path.basename(searchablePath), matchCount: matches.length },
-                  "일별 스캔[소요량]: 표 머리행으로 확인된 키워드 수량 행 없음 — 수량을 짐작하지 않고 제외",
+              // 2026-12-30: 못 찾은 경우에도 조용히 버리지 않는다. 내역서 행에 키워드·단위·숫자가 있는데
+              // 어느 칸이 수량인지 모르면 숫자를 짐작하지 않고 "수량 확인 필요"로 남겨 사람이 보게 한다.
+              const entries: { match: SearchMatch; need: QualifiedRow | null; matchedKeyword: string; row: DocRow }[] = [
+                ...check.found,
+                ...check.undecided.map(({ match, matchedKeyword, row }) => ({ match, need: null, matchedKeyword, row })),
+              ];
+              if (check.undecided.length > 0) {
+                funnel.needUndecided += check.undecided.length;
+                logger.warn(
+                  { noticeNumber, fileName: path.basename(searchablePath), rows: check.undecided.map((u) => ({ why: u.why, text: u.row.t.slice(0, 160) })) },
+                  "일별 스캔[소요량]: 내역서에 키워드가 있으나 수량 칸을 확정하지 못함 — 수량 확인 필요로 남김",
                 );
               }
-              for (const { match, need, matchedKeyword, row } of structuredEntries) {
-                if (match.section === "관급자재") continue;
+              for (const { match, need, matchedKeyword, row } of entries) {
                 logger.debug(
                   { noticeNumber, sheet: row.sh, row: row.r, item: row.item, qty: row.qty, unit: row.unit },
                   "일별 스캔[소요량]: 표 구조로 확인한 수량 행",
                 );
-                const quantityValue = need.areaSqm ?? need.quantity;
-                const unit = need.areaSqm !== null ? "㎡" : need.unitLabel;
-                const quantityText = need.quantityText;
+                const quantityText = need?.quantityText ?? UNDECIDED_QUANTITY_TEXT;
 
                 // 요구사항(2026-09-18 사용자 재지적: "키워드가 있는 건 중 금액 설정하는
                 // 방법과 10억이상 공사건 중 키워드가 없는건 중 제목에 새로 지정하는
@@ -1202,8 +1198,6 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
                     attachmentFileName: matchedFileName,
                     attachmentStoredPath: path.relative(SCAN_ROOT, storedPath),
                   },
-                  quantityValue,
-                  unit,
                   need,
                 });
               }
@@ -1249,21 +1243,43 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
           // 2026-11-04 소요량 판정: 같은 공고의 유효 내역서 행을 합쳐 총 소요량을 낸다.
           // 기존 규칙("부직포는 1,000㎡ 이하는 리드로 보지 말 것")을 단독 매칭이 아니라
           // 공고 전체 총량에 적용한다 — 면적으로 환산되지 않는 행(kg·개 등)이 있으면 유지.
-          let finalInserts = dedupedPendingInserts;
-          if (dedupedPendingInserts.length > 0) {
-            const summary = summarizeNeed(dedupedPendingInserts.map((entry) => entry.need));
-            const hasNonAreaRow = dedupedPendingInserts.some((entry) => entry.need.areaSqm === null);
+          // 2026-12-30: 같은 내역서를 엑셀과 PDF로 함께 올린 공고가 많다. PDF도 읽게 되면서 같은 품목·수량이 두
+          // 파일에서 나올 수 있으므로, 총 소요량은 파일이 달라도 품목·규격·수량이 같으면 한 번만 더한다. 같은
+          // 이유로 수량을 이미 찾은 공고에서 그 수량이 적힌 "확인 필요" 행(다른 형식의 사본)은 뺀다.
+          const squeeze = (text: string) => text.replace(/[\s,]/g, "");
+          const foundNeeds = dedupedPendingInserts.flatMap((entry) => (entry.need ? [entry.need] : []));
+          const needs = [
+            ...new Map(foundNeeds.map((need) => [squeeze(`${need.itemName}|${need.specification ?? ""}|${need.quantityText}`), need])).values(),
+          ];
+          const candidateInserts = dedupedPendingInserts.filter(
+            (entry) =>
+              entry.need !== null ||
+              !foundNeeds.some((need) => squeeze(entry.values.surroundingText ?? "").includes(String(need.quantity))),
+          );
+          let finalInserts = candidateInserts;
+          if (candidateInserts.length > 0) {
+            const summary = summarizeNeed(needs);
+            // 수량을 못 읽은 행이 있으면 총량이 1,000㎡ 이하인지 알 수 없으므로 남긴다.
+            const hasNonAreaRow = candidateInserts.some((entry) => entry.need === null || entry.need.areaSqm === null);
             if (summary.totalAreaSqm !== null && summary.totalAreaSqm <= 1000 && !hasNonAreaRow) {
               finalInserts = [];
+              reportIssue(
+                "small",
+                candidateInserts[0]!.values.attachmentFileName ?? "",
+                `총 ${Math.round(summary.totalAreaSqm).toLocaleString("ko-KR")}㎡`,
+              );
               logger.info(
-                { noticeNumber, totalAreaSqm: summary.totalAreaSqm, rows: dedupedPendingInserts.length },
+                { noticeNumber, totalAreaSqm: summary.totalAreaSqm, rows: candidateInserts.length },
                 "일별 스캔: 내역서 총 소요량 1,000㎡ 이하라 리드 제외",
               );
             } else {
-              for (const entry of dedupedPendingInserts) {
-                entry.values.surroundingText = `[소요량 판정] ${summary.text} · 이 항목: ${entry.need.itemName}${
-                  entry.need.specification ? ` / ${entry.need.specification}` : ""
-                } ${entry.need.quantityText}\n${entry.values.surroundingText ?? ""}`;
+              for (const entry of candidateInserts) {
+                const itemText = entry.need
+                  ? `${entry.need.itemName}${entry.need.specification ? ` / ${entry.need.specification}` : ""} ${entry.need.quantityText}`
+                  : "수량 칸을 읽지 못함(내역서 원문 확인 필요)";
+                entry.values.surroundingText = `[소요량 판정] ${
+                  needs.length > 0 ? `${summary.text} · ` : ""
+                }이 항목: ${itemText}\n${entry.values.surroundingText ?? ""}`;
               }
             }
           }
@@ -1310,7 +1326,11 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
               row.values.constructionPeriodText = period?.text ?? "";
             }
 
+            // 다시 검색할 때는 판정 문구가 바뀌어 유니크 인덱스에 안 걸릴 수 있으므로, 이미 있는 결과
+            // (같은 공고·키워드·수량)는 넣지 않는다.
+            const known = options.recheck ? await knownResultKeys(run.adminUserId, noticeNumber) : null;
             for (const row of finalInserts) {
+              if (known?.has(`${row.values.matchedKeyword}|${row.values.quantityText ?? ""}`)) continue;
               try {
                 const inserted = await db
                   .insert(awardedMatchesTable)
@@ -1331,7 +1351,7 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
         // "사용자지정"(2차 키워드) 조건: 위 primaryPipeline에서 1차 키워드가
         // 이 공고에 대해 실제로 매칭되지 않았을 때만 적용한다(중복 리드 방지 —
         // 2026-09-18 사용자 재지적 참고).
-        if (!primaryMatchedAny && settings.secondaryKeywords.length > 0) {
+        if (!options.recheck && !primaryMatchedAny && settings.secondaryKeywords.length > 0) {
           const secondaryAwardAmount = Number(award.sucsfbidAmt ?? 0) || null;
           const inSecondaryRange = isWithinSecondaryAwardRange(secondaryAwardAmount, settings);
           if (inSecondaryRange) {
@@ -1443,7 +1463,7 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
     // 리드로 남긴다 — 사용자 확인(2026-09-14): "LH는 수량 없이도 리드로 표시".
     // 낙찰업체명/연락처는 1차 버전에서 제공하지 않는다(사용자 확인: "1차는
     // 업체정보 없이 출시") — lh-source.ts 상단 주석 참고.
-    if (settings.enabledSources.includes("LH")) {
+    if (!options.recheck && settings.enabledSources.includes("LH")) {
       for (const dateKey of targetDateKeys) {
         throwIfCancelled(run.id);
         const date = kstDateFromKey(dateKey);
@@ -1598,10 +1618,12 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
     // 많았는데"): data.go.kr 일일 호출 한도 초과로 상세 조회 자체가 실패하면
     // 매칭 결과가 조용히 0건이 되어 "진짜로 해당 키워드가 없다"와 구분이 안
     // 됐다. 화면의 "오류" 컬럼에 원인을 명확히 남겨 혼동을 막는다.
-    const errorMessage =
+    // 2026-12-30: 내역서로 보이는 파일을 못 읽었거나 수량을 확정하지 못한 것도 같은 칸에 드러낸다.
+    const quotaMessage =
       funnel.quotaExceeded > 0
         ? `공공데이터포털(data.go.kr) 일일 호출 한도 초과로 ${funnel.quotaExceeded}건의 공고 상세를 확인하지 못했습니다. 보통 자정(KST) 이후 한도가 초기화되니 내일 다시 확인해 주세요.`
         : null;
+    const errorMessage = [quotaMessage, describeIssuesForRun(run.id)].filter(Boolean).join(" ") || null;
     // 중지된 실행(status가 이미 "cancelled")을 "completed"로 덮어쓰지 않도록
     // running 상태일 때만 갱신한다.
     const [completed] = await db
@@ -1639,6 +1661,14 @@ export async function executeScanRun(run: DailyScanRun): Promise<DailyScanRun> {
   } finally {
     cancelRequestedRunIds.delete(run.id);
   }
+}
+
+async function knownResultKeys(adminUserId: number, noticeNumber: string): Promise<Set<string>> {
+  const rows = await db
+    .select({ keyword: awardedMatchesTable.matchedKeyword, quantityText: awardedMatchesTable.quantityText })
+    .from(awardedMatchesTable)
+    .where(and(eq(awardedMatchesTable.adminUserId, adminUserId), eq(awardedMatchesTable.noticeNumber, noticeNumber)));
+  return new Set(rows.map((row) => `${row.keyword}|${row.quantityText ?? ""}`));
 }
 
 async function getScanRunById(runId: number): Promise<DailyScanRun | undefined> {
@@ -1832,6 +1862,7 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
           attachmentFileName: match.attachmentFileName,
         })),
         attachments,
+        issues: takeScanIssues(run.id),
       });
     } finally {
       if (excelPath) await rm(excelPath, { force: true }).catch(() => undefined);

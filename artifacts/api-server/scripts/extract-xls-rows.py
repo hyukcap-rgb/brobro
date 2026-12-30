@@ -8,6 +8,12 @@ import json
 import struct
 import sys
 
+# 2026-12-30: xlrd는 이상한 수식·레코드를 만나면 "*** formula ..." / "WARNING *** ..." 경고를 표준출력(stdout)에
+# 찍는다. 이 스크립트는 결과 JSON도 stdout으로 내보내므로 경고가 앞에 섞이면 JSON 해석이 실패해 그 내역서
+# 전체가 검색에서 빠졌다. 읽는 동안 stdout을 stderr로 돌리고, 결과 JSON만 원래 stdout에 쓴다.
+_real_stdout = sys.stdout
+sys.stdout = sys.stderr
+
 import xlrd
 import xlrd.book
 
@@ -26,9 +32,9 @@ xlrd.book.Book.handle_supbook = _tolerant_handle_supbook
 
 def open_book(path):
     try:
-        return xlrd.open_workbook(path, formatting_info=True, on_demand=True), True
+        return xlrd.open_workbook(path, formatting_info=True, on_demand=True, logfile=sys.stderr), True
     except Exception:
-        return xlrd.open_workbook(path, on_demand=True), False
+        return xlrd.open_workbook(path, on_demand=True, logfile=sys.stderr), False
 
 
 book, formatted = open_book(sys.argv[1])
@@ -64,4 +70,5 @@ for index in range(book.nsheets):
         "rows": rows,
     })
     book.unload_sheet(index)
-print(json.dumps(out, ensure_ascii=False))
+_real_stdout.write(json.dumps(out, ensure_ascii=False))
+_real_stdout.flush()

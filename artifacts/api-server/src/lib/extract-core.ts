@@ -59,17 +59,33 @@ export function stripXml(xml: string): string {
     .trim();
 }
 
+// 한컴오피스 한셀(HCell)이 저장한 xlsx는 태그에 이름공간 접두어가 붙는다(<x:row>, <x:c>, <x:v>, <x:si>).
+// 2026-11-24 확인: 지자체·교육청 내역서 xlsx의 상당수가 한셀 저장본이라, 접두어 없는 태그만 찾던 파서가
+// 이 파일들에서 글자를 하나도 못 뽑았다(키워드 검색 누락 + 품목 0개). 태그 이름의 접두어만 떼어 낸다.
+export function unprefixOoxml(xml: string): string {
+  return xml.indexOf(":") === -1 ? xml : xml.replace(/<(\/?)[A-Za-z][\w.-]*:(?=[A-Za-z])/g, "<$1");
+}
+
+/** 공유 문자열 <si> 본문 → 글자. 서식 조각(<r><t>품</t></r><r><t>명</t></r>)을 띄어 쓰지 않고 이어 붙이고, 윗주(<rPh>)는 뺀다. */
+export function sharedStringText(si: string): string {
+  const body = si.replace(/<rPh\b[\s\S]*?<\/rPh>/g, "");
+  const parts = [...body.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g)].map((m) => m[1] ?? "");
+  if (!parts.length) return stripXml(body);
+  return decodeXml(parts.join("")).replace(/\s+/g, " ").trim();
+}
+
 export async function command(
   command: string,
   args: string[],
   cwd?: string,
   timeoutMs = COMMAND_TIMEOUT_MS,
+  maxBuffer = 32 * 1024 * 1024,
 ): Promise<string> {
   const result = await execFileAsync(command, args, {
     cwd,
     timeout: timeoutMs,
     killSignal: "SIGKILL",
-    maxBuffer: 32 * 1024 * 1024,
+    maxBuffer,
     encoding: "utf8",
   });
   return result.stdout;
@@ -105,11 +121,65 @@ async function openZip(filePath: string): Promise<unzipper.CentralDirectory> {
   }
 }
 
-// 2026-11-04: 나라장터 내역서 생성기 중 일부는 엑셀 XML 태그에 네임스페이스 접두어를
-// 붙인다(<x:sst><x:si><x:t>…, <x:row><x:c r="A1">…). 기존 파서는 <si>/<row>/<c>만
-// 찾아서 이런 내역서는 글자를 하나도 못 읽었다(검색 0건). 접두어를 떼고 파싱한다.
-function stripXmlPrefixes(xml: string): string {
-  return xml.replace(/<(\/?)[A-Za-z][\w.-]*:(?=[A-Za-z])/g, "<$1");
+/**
+ * 확장자와 상관없이 ZIP 안이 엑셀 통합 문서인지 본다(2026-11-24).
+ * 한셀 문서(.cell)는 xlsx와 같은 구조로 저장되는 경우가 많고, .xlsb는 xl/workbook.bin을 가진다.
+ */
+export async function zipWorkbookKind(filePath: string): Promise<"xlsx" | "xlsb" | null> {
+  try {
+    const archive = await unzipper.Open.file(filePath);
+    const names = new Set(archive.files.map((f) => f.path.toLowerCase()));
+    if (names.has("xl/workbook.xml")) return "xlsx";
+    if (names.has("xl/workbook.bin")) return "xlsb";
+  } catch {
+    // ZIP이 아니거나 깨졌으면 판정하지 않는다.
+  }
+  return null;
+}
+
+/** .xlsb(엑셀 바이너리)를 scripts/extract-xlsb-rows.py로 읽는다. 결과: 시트별 행·칸. */
+export interface SheetRowsJson {
+  name: string;
+  hidden: boolean;
+  hiddenCols: number[];
+  rows: { r: number; hidden: boolean; cells: [number, string][] }[];
+}
+export async function readXlsbRows(filePath: string): Promise<SheetRowsJson[]> {
+  const scriptPath = path.resolve(import.meta.dirname, "..", "scripts", "extract-xlsb-rows.py");
+  const { stdout } = await execFileAsync("python3", [scriptPath, filePath], {
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+    maxBuffer: 128 * 1024 * 1024,
+    encoding: "utf8",
+  });
+  return JSON.parse(stdout) as SheetRowsJson[];
+}
+
+function columnName(c: number): string {
+  let n = c;
+  let out = "";
+  while (n > 0) {
+    const m = (n - 1) % 26;
+    out = String.fromCharCode(65 + m) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out || "A";
+}
+
+async function extractXlsb(filePath: string): Promise<ExtractedSegment[]> {
+  const segments: ExtractedSegment[] = [];
+  for (const sheet of await readXlsbRows(filePath)) {
+    if (isReferenceSheet(sheet.name)) continue;
+    for (const row of sheet.rows) {
+      const cells = row.cells.map(([c, text]) => ({ address: `${columnName(c)}${row.r}`, text }));
+      const fullContext = cells.map((cell) => `${cell.address}=${cell.text}`).join(" | ");
+      const itemContext = fullContext.length > MAX_ITEM_CONTEXT_CHARS ? fullContext.slice(0, MAX_ITEM_CONTEXT_CHARS) : fullContext;
+      for (const cell of cells) {
+        segments.push({ text: cell.text, itemContext, sheet: sheet.name, page: null, location: `${sheet.name}!${cell.address}` });
+      }
+    }
+  }
+  return segments;
 }
 
 async function unzipText(
@@ -156,6 +226,20 @@ async function unzipText(
 // 아예 쓰지 않았다(공종별내역서의 실제 수량·금액 칸이 0). 시트 이름에
 // "일위대가"를 추가로 거른다.
 const EXCLUDED_REFERENCE_SHEET_PATTERN = /단가|재료비|유가정보|운반거리조견표|일위대가/;
+// 2026-12-30: "공내역서(단가포함)"처럼 진짜 내역서 시트인데 이름에 "단가"가 들어갔다는 이유로 통째로
+// 빠지지 않게 한다. 단가산출·일위대가·자재단가 같은 참고용 시트는 그대로 뺀다.
+const REAL_BOQ_SHEET_PATTERN = /내\s*역/;
+const REFERENCE_KIND_PATTERN =
+  /일\s*위|호\s*표|산\s*근|단\s*가\s*(?:산\s*출|대\s*비|비\s*교|조\s*사|목\s*록|표)|자\s*재|노\s*임|노\s*무|중\s*기|기계\s*경비|재료비|견\s*적/;
+
+/** 시트 이름이 "내역서"이면서 단가산출·일위대가 같은 참고 자료가 아닌가. */
+export function isRealBoqName(name: string): boolean {
+  return REAL_BOQ_SHEET_PATTERN.test(name) && !REFERENCE_KIND_PATTERN.test(name);
+}
+
+function isReferenceSheet(name: string): boolean {
+  return EXCLUDED_REFERENCE_SHEET_PATTERN.test(name) && !isRealBoqName(name);
+}
 
 // 요구사항(2026-10-26, 위와 같은 리포트): 같은 파일의 "공종별내역서"라는
 // 시트(제목 셀이 스스로 "[ 원가 분석용 자료 ]"라고 밝히고 있다)는 이름만으로는
@@ -195,7 +279,7 @@ function isReferenceOnlyContentSheet(
 async function resolveSheetNames(archive: unzipper.CentralDirectory): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   try {
-    const relsXml = stripXmlPrefixes(await unzipText(archive, "xl/_rels/workbook.xml.rels"));
+    const relsXml = unprefixOoxml(await unzipText(archive, "xl/_rels/workbook.xml.rels"));
     const ridToTarget = new Map<string, string>();
     for (const rel of relsXml.matchAll(/<Relationship\b([^>]*)\/>/g)) {
       const attrs = rel[1];
@@ -203,7 +287,7 @@ async function resolveSheetNames(archive: unzipper.CentralDirectory): Promise<Ma
       const target = /\bTarget="([^"]+)"/.exec(attrs)?.[1];
       if (id && target) ridToTarget.set(id, target);
     }
-    const workbookXml = stripXmlPrefixes(await unzipText(archive, "xl/workbook.xml"));
+    const workbookXml = unprefixOoxml(await unzipText(archive, "xl/workbook.xml"));
     for (const sheetTag of workbookXml.matchAll(/<sheet\b([^>]*)\/>/g)) {
       const attrs = sheetTag[1];
       const name = /\bname="([^"]*)"/.exec(attrs)?.[1];
@@ -228,10 +312,10 @@ async function resolveSheetNames(archive: unzipper.CentralDirectory): Promise<Ma
 async function extractXlsx(filePath: string): Promise<ExtractedSegment[]> {
   const archive = await openZip(filePath);
   const entries = archive.files.map((entry) => entry.path);
-  const sharedXml = stripXmlPrefixes(await unzipText(archive, "xl/sharedStrings.xml"));
+  const sharedXml = unprefixOoxml(await unzipText(archive, "xl/sharedStrings.xml"));
   // 빈 공유 문자열(<si/>)도 인덱스 하나를 차지하므로 건너뛰지 않고 ""로 둔다.
   const sharedStrings = [...sharedXml.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map((match) =>
-    match[1] === undefined ? "" : stripXml(match[1]),
+    match[1] === undefined ? "" : sharedStringText(match[1]),
   );
   const sheetNameMap = await resolveSheetNames(archive);
   const sheets = entries.filter((entry) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(entry));
@@ -239,8 +323,8 @@ async function extractXlsx(filePath: string): Promise<ExtractedSegment[]> {
   for (const sheetEntry of sheets) {
     const internalSheetName = path.basename(sheetEntry, ".xml");
     const sheetName = sheetNameMap.get(internalSheetName) ?? internalSheetName;
-    if (EXCLUDED_REFERENCE_SHEET_PATTERN.test(sheetName)) continue;
-    const xml = stripXmlPrefixes(await unzipText(archive, sheetEntry));
+    if (isReferenceSheet(sheetName)) continue;
+    const xml = unprefixOoxml(await unzipText(archive, sheetEntry));
     // 빈 행도 <row r="5" s="2" customFormat="1"/>처럼 자체 닫힘으로 나온다 —
     // 예전 패턴은 이걸 다음 행 내용과 한 행으로 묶어버렸다(아래 셀 패턴과 같은 원인).
     const rowMatches = [...xml.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)];
@@ -366,7 +450,10 @@ async function extractLegacy(filePath: string, extension: string): Promise<Extra
     // bundled) so the script is found regardless of the process start directory.
     const scriptPath = path.resolve(import.meta.dirname, "..", "scripts", "extract-xls.py");
     try {
-      return JSON.parse(await command("python3", [scriptPath, filePath])) as ExtractedSegment[];
+      // 큰 내역서 .xls는 행 문맥까지 합치면 32MB를 넘는다(2026-12-30 실측: stdout maxBuffer 초과로 파일 전체 누락).
+      return JSON.parse(
+        await command("python3", [scriptPath, filePath], undefined, COMMAND_TIMEOUT_MS, 256 * 1024 * 1024),
+      ) as ExtractedSegment[];
     } catch (error) {
       throw new Error(`XLS 셀 파싱 실패: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -423,6 +510,15 @@ async function sniffContainer(filePath: string): Promise<ContainerKind> {
   }
 }
 
+// 확장자가 .xls가 아니거나 깨진 구형 엑셀("내역서_xls" 등)도 안의 스트림 이름으로 알아본다(2026-12-30).
+// OLE 디렉터리의 스트림 이름은 UTF-16LE로 저장된다: 엑셀은 "Workbook"(97 이후) 또는 "Book"(95).
+export async function isLegacyWorkbook(filePath: string): Promise<boolean> {
+  if (path.extname(filePath).toLowerCase() === ".xls") return true;
+  const bytes = await readFile(filePath);
+  if (bytes.includes(Buffer.from("FileHeader", "utf16le")) && bytes.includes(Buffer.from("BodyText", "utf16le"))) return false;
+  return bytes.includes(Buffer.from("Workbook\u0000", "utf16le"));
+}
+
 // HWP 5.0은 본문(BodyText)이 zlib(raw deflate)으로 압축된 OLE 스트림이라,
 // extractLegacy의 `strings` 방식으로는 스트림 이름과 목차 번호 정도만 나온다
 // (실측: 4,468자짜리 구매시방서에서 strings 출력은 88줄 전부 무의미한 문자열).
@@ -447,17 +543,35 @@ async function extractHwp5(filePath: string): Promise<ExtractedSegment[]> {
 // 문단/줄 순서), 그 순서를 따라가며 "지금 어느 구분 아래인지"를 갱신하면 별도
 // 포맷별 파싱 없이도 전체 포맷에 동일하게 적용할 수 있다. 시트가 바뀌면(새
 // 내역서/새 표) 상태를 초기화한다.
-function tagMaterialSections(segments: ExtractedSegment[]): void {
+// 2026-12-30: "관급"이 구분 행이 아니라 품목 행의 비고 칸에 적힌 경우(예: "레미콘 | 25-21-12 | ㎥ | 80 | 관급")에는
+// 그 행 하나만 관급이다. 예전에는 그 칸 뒤로 시트 끝까지 전부 관급으로 보아 뒤에 나오는 부직포까지 빠질 수 있었다.
+function isRemarkCell(segment: ExtractedSegment, label: string): boolean {
+  if (!segment.sheet || !segment.itemContext) return false;
+  const cells = segment.itemContext.split(" | ").map((part) => part.replace(/^(?:[A-Z]{1,3}\d+|R\d+C\d+)=/, "").trim());
+  return cells.length >= 3 && cells[0] !== label && cells.some((cell) => /^[\d,]+(?:\.\d+)?$/.test(cell));
+}
+
+export function tagMaterialSections(segments: ExtractedSegment[]): void {
   let current: "관급자재" | "사급자재" | null = null;
   let currentSheet: string | null | undefined;
   let sheetSeen = false;
-  for (const segment of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!;
     if (!sheetSeen || segment.sheet !== currentSheet) {
       current = null;
       currentSheet = segment.sheet;
       sheetSeen = true;
     }
     const label = segment.text.trim().replace(/[:：]\s*$/, "");
+    const isLabel = /^(?:관급|사급)(?:자재)?$/.test(label);
+    if (isLabel && isRemarkCell(segment, label)) {
+      const rowSection = label.startsWith("관급") ? "관급자재" : "사급자재";
+      segment.section = rowSection;
+      for (let j = i - 1; j >= 0 && segments[j]!.sheet === segment.sheet && segments[j]!.itemContext === segment.itemContext; j--) {
+        segments[j]!.section = rowSection;
+      }
+      continue;
+    }
     if (label === "관급자재" || label === "관급") {
       current = "관급자재";
     } else if (label === "사급자재" || label === "사급") {
@@ -478,6 +592,7 @@ async function extractSegmentsImpl(filePath: string): Promise<ExtractedSegment[]
   if (container === "ole") {
     if (extension === ".xls") return extractLegacy(filePath, ".xls");
     if (extension === ".doc") return extractLegacy(filePath, ".doc");
+    if (await isLegacyWorkbook(filePath)) return extractLegacy(filePath, ".xls");
     // .hwp / .hwpx / 확장자가 엉뚱한 경우까지 전부 HWP 5.0으로 본다.
     try {
       return await extractHwp5(filePath);
@@ -494,6 +609,11 @@ async function extractSegmentsImpl(filePath: string): Promise<ExtractedSegment[]
     if (extension === ".docx") {
       return extractOfficeXml(filePath, /^word\/document\.xml$/i, "DOCX");
     }
+    // 한셀(.cell)·엑셀 바이너리(.xlsb)·확장자가 깨진 엑셀은 확장자가 아니라 안의 구조로 고른다.
+    // (narafile 2026-11-24 수정 이식. 예전에는 HWPX로 잘못 열어 글자를 하나도 못 읽었다.)
+    const workbook = await zipWorkbookKind(filePath);
+    if (workbook === "xlsx") return extractXlsx(filePath);
+    if (workbook === "xlsb") return extractXlsb(filePath);
     return extractOfficeXml(filePath, /^(?:Contents|contents)\/section\d+\.xml$/, "HWPX");
   }
 

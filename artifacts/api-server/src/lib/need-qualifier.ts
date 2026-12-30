@@ -14,6 +14,8 @@
 // 3) 문장형 텍스트(…한다, …할 것, 이상/이하/겹침 등)는 내역서 안에 있어도 버린다.
 // 4) 같은 공고의 유효 행을 모아 총 소요량(㎡ 환산 가능하면 ㎡)을 계산한다.
 
+import { isRealBoqName } from "./extract-core";
+
 export type DocKind = "boq" | "spec" | "unknown";
 
 const BOQ_NAME = /(내역|산출|물량|수량|boq|단가|원가계산|견적서|설계서)/i;
@@ -23,8 +25,14 @@ const BOQ_HEADER_TOKENS = [/(품\s*명|공\s*종|명\s*칭|공종명|품목)/, /
 // 파일 이름(ZIP 안 파일이면 압축파일 이름도 함께)과 내용으로 문서 종류를 정한다.
 export function classifyDocument(fileNames: string[], segmentTexts: Iterable<string>): DocKind {
   const names = fileNames.join(" ");
+  // 압축 이름이 "시방서 및 내역서.zip"이어도 안의 파일 이름이 "내역서.xlsx"면 내역서다(2026-12-30).
+  const own = fileNames[fileNames.length - 1] ?? "";
+  if (BOQ_NAME.test(own) && !/시방/.test(own)) return "boq";
+  // 엑셀은 이름에 "공고"·"계약" 같은 말이 있어도 내용으로 정한다("공고용_○○도로 확장공사.xlsx"가 이름 때문에
+  // 공고문으로 분류돼 내역서가 통째로 빠졌다).
+  const spreadsheet = /\.(?:xlsx?|xlsm|xlsb|cell)$/i.test(own);
   if (BOQ_NAME.test(names) && !/시방/.test(names)) return "boq";
-  if (SPEC_NAME.test(names) && !BOQ_NAME.test(names)) return "spec";
+  if (!spreadsheet && SPEC_NAME.test(names) && !BOQ_NAME.test(names)) return "spec";
   // 이름만으로 모르면 내용에 "품명/규격/단위/수량" 머리행이 있는지 본다.
   let scanned = 0;
   for (const text of segmentTexts) {
@@ -268,7 +276,7 @@ const QUANTITY_SECTION = /(내\s*역\s*서|집\s*계\s*표|물\s*량\s*표|수\s
 export function dropUnitPriceSections<T extends { text: string; sheet: string | null }>(segments: T[]): T[] {
   let inUnitPrice = false;
   return segments.filter((segment) => {
-    if (segment.sheet) return !UNIT_PRICE_SECTION.test(segment.sheet);
+    if (segment.sheet) return !UNIT_PRICE_SECTION.test(segment.sheet) || isRealBoqName(segment.sheet);
     const heading = segment.text.trim();
     if (heading.length <= 30) {
       if (UNIT_PRICE_SECTION.test(heading)) inUnitPrice = true;

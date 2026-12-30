@@ -9,6 +9,7 @@ import { sendTestEmail } from "./lib/mailer";
 import { requestBuffer, formatServiceKey, compactDate } from "./lib/bid-processing";
 import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
+import { startMissedRecheck } from "./lib/missed-recheck";
 
 // 요구사항(2026-09-14 사용자 요청: "테스트 메일 보내줘"): SEND_TEST_EMAIL_TO가
 // 설정되어 있으면 기동 시 1회 테스트 메일을 보낸다. 평소에는 이 환경변수가
@@ -125,6 +126,7 @@ ensureSchema()
   .then(() => startDailyScanScheduler())
   .then(() => startAttachmentCleanupScheduler())
   .then(() => startConstructionPeriodBackfill())
+  .then(() => startMissedRecheck())
   .then(() => maybeSendTestEmail())
   .then(async () => {
     // RESEND_SCAN_EMAIL_DATE=YYYY-MM-DD 가 있으면 그날 자동 스캔 결과 메일을 1회 재발송.
