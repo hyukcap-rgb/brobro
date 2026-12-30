@@ -157,6 +157,7 @@ export async function runMissedRecheck(): Promise<void> {
     logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 이 작업이 잘못 넣은 행 정리");
   }
   await logRecheckSummary();
+  await logRecheckDetails();
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const steps = PERIODS.flatMap((period) =>
     admins
