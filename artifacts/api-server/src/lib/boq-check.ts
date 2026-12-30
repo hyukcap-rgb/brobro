@@ -35,6 +35,8 @@ export interface BoqCheck {
   undecided: UndecidedNeed[];
   /** 내역서에 키워드가 있지만 뺀 이유. 찾았거나 키워드가 없으면 null. */
   excludedReason: string | null;
+  /** 뺀 행의 글(나중에 판정이 맞았는지 로그로 확인할 수 있게). */
+  excludedSample?: string;
   /** 내역서로 보이는데 읽지 못한 이유. 정상이면 null. */
   unreadReason: string | null;
 }
@@ -159,6 +161,7 @@ export async function checkBoqFile(
   }
   if (result.found.length === 0 && result.undecided.length === 0) {
     result.excludedReason = reason ?? "수량이 적힌 품목 행이 아님";
+    result.excludedSample = result.matches[0]!.originalText.slice(0, 300);
   }
   return result;
 }

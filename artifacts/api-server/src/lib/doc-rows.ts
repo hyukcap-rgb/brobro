@@ -60,6 +60,7 @@ export interface DocRow {
   ref?: string[]; // 내역서: 이 행이 가리키는 호표
   sum?: 1; // 소계·합계 행
   hd?: 1; // 머리행
+  nq?: 1; // 머리행에 수량 칸이 아예 없는 표(자재 단가 목록 등)의 행
 }
 
 // ---------- 문서 종류 ----------
@@ -343,6 +344,7 @@ function mapGrid(grid: Grid): DocRow[] {
         if (spec) base.spec = spec.slice(0, 200);
         const unit = cells.get("unit")?.join(" ").trim();
         if (unit) base.unit = unit.slice(0, 20);
+        if (mapping.qty === undefined) base.nq = 1;
         const qtyText = cells.get("qty")?.[0];
         base.qty = parseNumber(qtyText);
         if (base.qty === null && qtyText) {

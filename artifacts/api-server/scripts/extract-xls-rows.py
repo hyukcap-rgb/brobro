@@ -29,6 +29,22 @@ def _tolerant_handle_supbook(self, data):
 
 xlrd.book.Book.handle_supbook = _tolerant_handle_supbook
 
+# 2026-12-30: 이름 정의(예: '관급1')가 자기 자신을 돌려 가리키면 xlrd가 "Excessive indirect references"로 파일
+# 전체를 포기한다. 이름 정의의 계산값은 쓰지 않으므로 그 이름만 건너뛴다.
+_original_evaluate_name = getattr(xlrd.book, "evaluate_name_formula", None)
+
+
+def _tolerant_evaluate_name(book, nobj, *args, **kwargs):
+    try:
+        return _original_evaluate_name(book, nobj, *args, **kwargs)
+    except Exception:
+        nobj.evaluated = 1
+        return None
+
+
+if _original_evaluate_name is not None:
+    xlrd.book.evaluate_name_formula = _tolerant_evaluate_name
+
 
 def open_book(path):
     try:

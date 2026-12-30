@@ -1082,7 +1082,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
                 funnel.needRejectedRow += matches.length;
                 reportIssue("excluded", path.basename(searchablePath), check.excludedReason);
                 logger.info(
-                  { noticeNumber, fileName: path.basename(searchablePath), matchCount: matches.length, reason: check.excludedReason },
+                  { noticeNumber, fileName: path.basename(searchablePath), matchCount: matches.length, reason: check.excludedReason, sample: check.excludedSample },
                   "일별 스캔[소요량]: 내역서에 키워드가 있지만 이유가 있어 제외",
                 );
               }

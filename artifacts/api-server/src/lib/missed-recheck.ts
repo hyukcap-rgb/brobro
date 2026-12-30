@@ -11,7 +11,7 @@ import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { adminUsersTable, db, pool } from "@workspace/db";
 import { collectAttachments } from "./bid-processing";
-import { isSpreadsheetName, looksLikeBoqName } from "./boq-check";
+import { isSpreadsheetName, looksLikeBoqName, UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { createPendingScanRun, executeScanRun, ScanAlreadyRunningError } from "./daily-scan";
 import { logger } from "./logger";
 import { SCAN_ROOT } from "./scan-storage";
@@ -68,6 +68,13 @@ async function markFinished(step: string, result: unknown): Promise<void> {
 
 export async function runMissedRecheck(): Promise<void> {
   const finished = await finishedSteps();
+  // 이 작업의 첫 실행(2026-12-30 14:33~)이 자재 단가 목록의 행을 "수량 확인 필요"로 잘못 넣었다. 그 문구는 이날
+  // 처음 생겼고 이 작업만 썼으므로, 고친 판정으로 다시 넣기 전에 한 번만 지운다.
+  if (!finished.has("cleanup-undecided")) {
+    const removed = await pool.query("DELETE FROM awarded_matches WHERE quantity_text = $1", [UNDECIDED_QUANTITY_TEXT]);
+    await markFinished("cleanup-undecided", { removed: removed.rowCount });
+    logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 잘못 넣은 '수량 확인 필요' 행 정리");
+  }
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
     .filter((step) => !finished.has(step.key));

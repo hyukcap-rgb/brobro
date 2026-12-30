@@ -237,6 +237,11 @@ export function isRealBoqName(name: string): boolean {
   return REAL_BOQ_SHEET_PATTERN.test(name) && !REFERENCE_KIND_PATTERN.test(name);
 }
 
+/** 자재·단가·일위대가·노임 같은 참고 자료 시트 이름인가("내역서"가 함께 들어 있어도). */
+export function isReferenceKind(name: string): boolean {
+  return REFERENCE_KIND_PATTERN.test(name);
+}
+
 function isReferenceSheet(name: string): boolean {
   return EXCLUDED_REFERENCE_SHEET_PATTERN.test(name) && !isRealBoqName(name);
 }

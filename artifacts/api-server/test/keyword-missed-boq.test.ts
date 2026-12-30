@@ -248,6 +248,20 @@ test("머리행이 없어 수량 칸을 모르면 '수량 확인 필요'로 남�
   assert.equal(result.undecided.length, 1);
 });
 
+test("자재 단가 목록(수량 칸이 없는 표)은 '수량 확인 필요'로 올리지 않는다", async () => {
+  const list: CellValue[][] = [
+    ["품명", "규격", "단위", "단가", "비고"],
+    ["부직포", "4ton/m, 450g/㎡", "M2", 1710, "유물/26/"],
+  ];
+  const plain: CellValue[][] = [["부직포", "3T", "M2", 1520, "유물/126/"]];
+  const boq: CellValue[][] = [["품명", "규격", "단위", "수량"], ["터파기", "보통토사", "㎥", 320]];
+  const result = await check(
+    await save("설계내역서.xlsx", workbook([{ name: "내역서", rows: boq }, { name: "자재조서", rows: list }, { name: "Sheet9", rows: plain }])),
+  );
+  assert.equal(result.found.length + result.undecided.length, 0);
+  assert.ok(result.excludedReason);
+});
+
 test("못 읽은 내역서와 뺀 이유를 돌려준다", async () => {
   const empty = await check(await save("내역서.xlsx", zip([{ name: "readme.txt", data: "x" }])));
   assert.ok(empty.unreadReason);

@@ -11,6 +11,7 @@
 //  X 제외   숨김 시트·행·열, 단가표·견적에만, 쓰이지 않는 호표, 다른 품목의 규격 칸, 수량 0·합계 행,
 //           품명 앞에서 수식어로만 쓰임(다른 제품)
 // 알림 대상 = A·B·C. 판정 근거(어느 파일·시트·행, 품명·규격·단위·수량·금액)를 함께 남긴다.
+import { isReferenceKind } from "./extract-core";
 import { DOC_TYPE_LABEL, type DocRow, type DocType } from "./doc-rows";
 import { normalizeForMatch } from "./keyword-text";
 
@@ -298,7 +299,10 @@ export function undecidedRows(rows: DocRow[], keyword: string): { row: DocRow; w
   const out: { row: DocRow; why: string }[] = [];
   for (const row of rows) {
     if (row.dt !== "boq" && row.dt !== "qty") continue;
-    if (row.hid || row.hd || row.sum || !hit(row.t)) continue;
+    if (row.hid || row.hd || row.sum || row.nq || !hit(row.t)) continue;
+    // 자재조서·단가 목록은 수량표가 아니다(시트 이름이나 "물자/337/" 같은 가격 출처 표시로 알아본다).
+    if (row.sh && isReferenceKind(row.sh)) continue;
+    if (/(?:물자|물정|유물|거가|거래|조사)\/\d/.test(row.t.replace(/\s+/g, ""))) continue;
     if (row.k === "row" && row.item !== undefined) {
       const named = hit(row.item) ? !isModifier(row.item, keyword) : specNamesMaterial(row.item, row.spec, keyword);
       if (named && row.qty === null && row.unit) out.push({ row, why: "수량 칸이 비어 있음" });
