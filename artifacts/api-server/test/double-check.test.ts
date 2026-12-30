@@ -47,6 +47,7 @@ test("이중 확인: 정상으로 빠지는 것은 올리지 않는다", () => {
   assert.equal(check(["부직포는 1m 이상 겹쳐 깐다"], { fileName: "시방서.hwp", attachmentName: "공사시방서.hwp" }).kind, "mention");
   assert.equal(check(["A1=부직포 | B1=345 | C1=㎡", "A2=부직포 | B2=174 | C2=㎡"]).kind, "mention", "합쳐도 1,000㎡ 이하");
   assert.equal(check(["A1=부직포 | B1=745 | C1=㎡", "A2=부직포 | B2=474 | C2=㎡"]).kind, "suspect", "합치면 1,000㎡ 초과");
+  assert.equal(check(["B11=일회용마스크 | C11=부직포(덴탈마스크/100장) | D11=EA | E11=30", "C37=멸균부직포거즈 | E37=EA | H37=2500"]).kind, "mention", "생활·위생용품");
   assert.equal(check(["A1=철근 | B1=5 | C1=ton"]).kind, "none");
 });
 
