@@ -35,8 +35,10 @@ import { logger } from "./logger";
 import { extractConstructionPeriod, extractConstructionPeriodFromDetail } from "./construction-period";
 import { summarizeNeed, type QualifiedRow } from "./need-qualifier";
 import type { DocRow } from "./doc-rows";
-import { checkBoqFile, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type SearchMatch } from "./boq-check";
-import { addScanIssue, clearScanIssues, describeIssuesForRun, takeScanIssues, type ScanIssue } from "./scan-issues";
+import { checkBoqFile, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type BoqCheck, type SearchMatch } from "./boq-check";
+import { crossCheckFile, type CrossCheckResult } from "./cross-check";
+import { addScanIssue, clearScanIssues, describeIssuesForRun, loadScanIssues, saveScanIssues, type ScanIssue } from "./scan-issues";
+import { judgeVolume, loadVolumeUnits } from "./volume-alert";
 
 // 요구사항(2026-09-28 사용자 요청: "이메일로 보내는것도 수량기준으로 정렬해서
 // 보내줘"): matches.tsx 화면의 기본 정렬을 수량 내림차순으로 바꾼 것과 같은
@@ -774,6 +776,14 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         } catch (error) {
           // 업무구분 하나가 실패해도 나머지(예: 공사)는 계속 진행한다.
           logger.warn({ err: error, source, date: date.key }, "일별 스캔: 낙찰 목록 조회 실패");
+          // 목록을 못 받으면 그날 공고가 통째로 빠지는데 예전에는 로그에만 남았다.
+          addScanIssue(run.id, {
+            kind: "awards",
+            noticeNumber: `${source} ${date.key}`,
+            noticeName: `${source} 낙찰 목록`,
+            fileName: "",
+            reason: `${source} ${date.key} 개찰분`,
+          });
           // 누락분 다시 검색은 한 번뿐이므로, 목록을 못 받은 채 "끝남"으로 적지 않게 실패로 돌려 다시 하게 한다.
           if (options.recheck) throw error;
         }
@@ -969,6 +979,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         // 찾는다(아래 "현장주소 재검색" 참고). 드물게 첨부파일이 아주 크더라도
         // 메모리를 과하게 쓰지 않도록 누적 길이를 제한한다.
         let allAttachmentText = "";
+        // 이중 확인: 글자에는 있는데 결과에 없는 파일. 이 공고가 결과에 들어가면 알리지 않는다.
+        const crossChecks: { fileName: string; result: CrossCheckResult }[] = [];
         const ATTACHMENT_TEXT_CAP = 300_000;
 
         const scratchDir = await mkdtemp(path.join(tmpdir(), "daily-scan-"));
@@ -1068,7 +1080,28 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               // 2026-11-04 소요량 판정(need-qualifier.ts): 수량 근거는 내역서뿐이다.
               // 시방서·공고문 등은 본문 누적(현장주소·공사기간 추출용)만 하고 매칭은 하지 않는다.
               // 판정은 boq-check.ts 한 곳에서 하고, 회귀 테스트도 같은 코드를 쓴다(2026-12-30).
-              const check = await checkBoqFile(searchablePath, attachment.name, segments, settings.matchKeywords);
+              let check: BoqCheck;
+              try {
+                check = await checkBoqFile(searchablePath, attachment.name, segments, settings.matchKeywords);
+              } catch (error) {
+                // 표 읽기가 파일 하나 때문에 죽어도 전체 검색은 계속한다(아래 이중 확인이 글자로 한 번 더 본다).
+                logger.error({ err: error, noticeNumber, fileName: path.basename(searchablePath) }, "일별 스캔[소요량]: 판정 중 오류");
+                check = { docKind: "unknown", matches: [], found: [], undecided: [], excludedReason: null, unreadReason: "판정 중 오류" };
+              }
+              // 이중 확인(2026-12-30 사용자 승인): 표 읽기와 따로 글자만으로 한 번 더 찾는다.
+              try {
+                const result = await crossCheckFile({
+                  filePath: searchablePath,
+                  attachmentName: attachment.name,
+                  segments,
+                  keywords: settings.matchKeywords,
+                  settled: check.found.length + check.undecided.length > 0,
+                  excludedReason: check.excludedReason,
+                });
+                if (result.kind !== "none") crossChecks.push({ fileName: path.basename(searchablePath), result });
+              } catch (error) {
+                logger.warn({ err: error, noticeNumber, fileName: path.basename(searchablePath) }, "이중 확인 실패(이 파일만 건너뜀)");
+              }
               const matches = check.matches;
               if (check.unreadReason) {
                 funnel.unreadBoqFiles += 1;
@@ -1284,6 +1317,15 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
                 entry.values.surroundingText = `[소요량 판정] ${
                   needs.length > 0 ? `${summary.text} · ` : ""
                 }이 항목: ${itemText}\n${entry.values.surroundingText ?? ""}`;
+              }
+            }
+          }
+          if (finalInserts.length === 0) {
+            for (const { fileName, result } of crossChecks) {
+              if (result.kind === "none") continue;
+              reportIssue(result.kind, fileName, result.reason);
+              if (result.kind === "suspect") {
+                logger.warn({ noticeNumber, fileName, reason: result.reason }, "이중 확인: 글자에는 있는데 결과에 없음");
               }
             }
           }
@@ -1628,6 +1670,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         ? `공공데이터포털(data.go.kr) 일일 호출 한도 초과로 ${funnel.quotaExceeded}건의 공고 상세를 확인하지 못했습니다. 보통 자정(KST) 이후 한도가 초기화되니 내일 다시 확인해 주세요.`
         : null;
     const errorMessage = [quotaMessage, describeIssuesForRun(run.id)].filter(Boolean).join(" ") || null;
+    await saveScanIssues(run.id);
     // 중지된 실행(status가 이미 "cancelled")을 "completed"로 덮어쓰지 않도록
     // running 상태일 때만 갱신한다.
     const [completed] = await db
@@ -1771,7 +1814,7 @@ export async function resendScheduleResultEmailsForDate(kstDate: string): Promis
     .orderBy(desc(dailyScanRunsTable.startedAt))
     .limit(50);
   const targets = runs.filter(
-    (run) => run.startedAt >= dayStart && run.startedAt < dayEnd && run.status === "completed" && run.matchesFound > 0,
+    (run) => run.startedAt >= dayStart && run.startedAt < dayEnd && run.status === "completed",
   );
   logger.info({ kstDate, runIds: targets.map((run) => run.id) }, `결과 메일 재발송 대상 ${targets.length}건`);
   for (const run of targets) await sendScheduleResultEmailIfNeeded(run);
@@ -1779,11 +1822,23 @@ export async function resendScheduleResultEmailsForDate(kstDate: string): Promis
 
 async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void> {
   try {
-    if (run.status !== "completed" || run.matchesFound <= 0) return;
+    // 2026-12-30 사용자 승인: 0건이어도 보낸다. 예전에는 0건이면 메일이 아예 안 가서 "없음"과 "고장"을 구분할 수
+    // 없었고, 못 읽은 내역서 안내도 함께 사라졌다. 검색이 실패한 날도 실패했다고 알린다(사용자가 중지한 것은 제외).
+    if (run.status !== "completed" && run.status !== "failed") return;
     const settings = await getAppSettings(run.adminUserId);
     if (settings.notificationEmails.length === 0) return;
     const matches = await listAwardedMatchesForRun(run.id);
-    if (matches.length === 0) return;
+    const alerts: string[] = [];
+    if (run.status === "failed") {
+      alerts.push(`자동 검색이 끝까지 돌지 못했습니다: ${run.errorMessage ?? "원인을 알 수 없음"}. 못 본 날짜는 다음 자동 검색 때 함께 확인합니다.`);
+    } else {
+      try {
+        alerts.push(...judgeVolume(await loadVolumeUnits(run.adminUserId, run.id)));
+      } catch (error) {
+        logger.warn({ err: error, runId: run.id }, "건수 급감 확인 실패(메일은 그대로 보냄)");
+      }
+    }
+    if (alerts.length > 0) logger.warn({ runId: run.id, adminUserId: run.adminUserId, alerts }, "매일 검색 알림");
 
     // 요구사항(2026-09-24 사용자 요청: "하나의 공고에서 여러개의 키워드가
     // 발견되면 키워드별로 검색하는건 맞지만 메일로 같은 첨부파일은 하나만
@@ -1842,7 +1897,7 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
     const dateLabel = formatDateLabel(run.targetDates);
     const excelLabel = dateLabel.replace("/", "월") + "일";
     let excelPath: string | null = null;
-    try {
+    if (matches.length > 0) try {
       excelPath = await buildMatchesXlsx(
         sortedNoticeGroups.flatMap((group) => group.members),
         { sheet1Name: `검색결과_${excelLabel}`, fileStem: `daily_${run.id}` },
@@ -1866,7 +1921,9 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
           attachmentFileName: match.attachmentFileName,
         })),
         attachments,
-        issues: takeScanIssues(run.id),
+        issues: await loadScanIssues(run.id),
+        awardsFound: run.awardsFound,
+        alerts,
       });
     } finally {
       if (excelPath) await rm(excelPath, { force: true }).catch(() => undefined);

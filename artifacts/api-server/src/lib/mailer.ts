@@ -86,6 +86,10 @@ export interface ScanResultEmailParams {
   attachments: ScanResultEmailAttachment[];
   /** 못 읽은 내역서, 키워드가 있지만 뺀 공고(표 아래에 이유와 함께 적는다). */
   issues?: ScanIssue[];
+  /** 이번에 확인한 낙찰공고 수(0건일 때 "정말 없음"인지 알 수 있게 적는다). */
+  awardsFound?: number;
+  /** 맨 위에 눈에 띄게 적을 경고(건수 급감, 검색 실패). */
+  alerts?: string[];
 }
 
 function escapeHtml(value: string): string {
@@ -116,14 +120,48 @@ function buildIssueSection(issues: ScanIssue[] = []): string {
     const more = list.length > MAX_ISSUE_LINES ? `<br>외 ${list.length - MAX_ISSUE_LINES}건` : "";
     return `<p style="margin-top:14px;font-size:13px;"><b>${title} ${list.length}건</b><br>${lines}${more}</p>`;
   };
+  const of = (kind: ScanIssue["kind"]) => issues.filter((issue) => issue.kind === kind);
+  const suspects = of("suspect");
+  // 이중 확인에 올라온 파일은 "뺀 공고"에 또 적지 않는다.
+  const listed = new Set(suspects.map((issue) => `${issue.noticeNumber}|${issue.fileName}`));
+  const noticeCount = (list: ScanIssue[]) => new Set(list.map((issue) => issue.noticeNumber)).size;
+  const counts = [
+    [noticeCount(of("mention")), "시방서·도면 등에 이름만 나온 공고"],
+    [noticeCount(of("outside")), "엑셀의 숨김 시트·단가표 등에만 글자가 있는 공고"],
+  ]
+    .filter(([n]) => Number(n) > 0)
+    .map(([n, label]) => `${label} ${n}건`)
+    .join(", ");
   return (
-    section("못 읽은 내역서(직접 확인 필요)", issues.filter((issue) => issue.kind === "unread")) +
-    section("내역서에 키워드가 있지만 1,000㎡ 이하라 뺀 공고", issues.filter((issue) => issue.kind === "small")) +
-    section("내역서에 키워드가 있지만 소요량이 아니라 뺀 공고", issues.filter((issue) => issue.kind === "excluded"))
+    section("이중 확인: 내역서 글자에는 있는데 결과에 없는 공고(직접 확인 필요)", suspects) +
+    section("못 읽은 내역서(직접 확인 필요)", of("unread")) +
+    section("내역서에 키워드가 있지만 1,000㎡ 이하라 뺀 공고", of("small")) +
+    section(
+      "내역서에 키워드가 있지만 소요량이 아니라 뺀 공고",
+      of("excluded").filter((issue) => !listed.has(`${issue.noticeNumber}|${issue.fileName}`)),
+    ) +
+    (counts ? `<p style="margin-top:14px;font-size:13px;color:#555;">목록에서 생략: ${counts}</p>` : "")
   );
 }
 
-function buildHtml(params: ScanResultEmailParams, skipped: string[] = []): string {
+function buildAlertBox(params: ScanResultEmailParams): string {
+  const awards = (params.issues ?? []).filter((issue) => issue.kind === "awards");
+  const lines = [
+    ...(params.alerts ?? []),
+    ...(awards.length > 0
+      ? [`낙찰 목록 ${awards.length}개를 받지 못해 일부 공고를 확인하지 못했습니다: ${awards.slice(0, 5).map((issue) => issue.reason).join(", ")}`]
+      : []),
+  ];
+  if (lines.length === 0) return "";
+  return `<div style="margin:12px 0;padding:10px 14px;border:2px solid #c62828;background:#fdecea;color:#8e1b1b;"><b>확인이 필요합니다</b><br>${lines.map(escapeHtml).join("<br>")}</div>`;
+}
+
+export function buildScanResultSubject(params: ScanResultEmailParams): string {
+  const warned = buildAlertBox(params) !== "";
+  return `${warned ? "[확인 필요] " : ""}나라장터 검색결과_${params.dateLabel}일_${params.matches.length}건`;
+}
+
+export function buildHtml(params: ScanResultEmailParams, skipped: string[] = []): string {
   const rows = params.matches
     .map((match) => {
       const cells = [
@@ -144,11 +182,17 @@ function buildHtml(params: ScanResultEmailParams, skipped: string[] = []): strin
   ).join("");
   return `
     <div style="font-family:sans-serif;font-size:14px;color:#222;">
-      <p>${params.dateLabel}일 나라장터 낙찰공고 자동 검색에서 ${params.matches.length}건의 신규 공고를 찾았습니다.</p>
-      <table style="border-collapse:collapse;margin-top:12px;">
-        <thead><tr>${headerCells}</tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
+      ${buildAlertBox(params)}
+      <p>${
+        params.matches.length > 0
+          ? `${params.dateLabel}일 나라장터 낙찰공고 자동 검색에서 ${params.matches.length}건의 신규 공고를 찾았습니다.`
+          : `${params.dateLabel}일 나라장터 낙찰공고 자동 검색에서 조건에 맞는 신규 공고가 없습니다.`
+      }${params.awardsFound !== undefined ? ` (확인한 낙찰공고 ${params.awardsFound.toLocaleString("ko-KR")}건)` : ""}</p>
+      ${
+        params.matches.length > 0
+          ? `<table style="border-collapse:collapse;margin-top:12px;"><thead><tr>${headerCells}</tr></thead><tbody>${rows}</tbody></table>`
+          : ""
+      }
       ${params.attachments.length > 0 ? `<p style="margin-top:12px;">첨부파일 ${params.attachments.length}건을 함께 보냅니다.</p>` : ""}
       ${skipped.length > 0 ? `<p style="margin-top:8px;color:#a15c00;">메일 용량 제한(25MB)으로 아래 ${skipped.length}개 파일은 첨부하지 못했습니다. 사이트에서 내려받아 주세요.<br>${skipped.map(escapeHtml).join("<br>")}</p>` : ""}
       ${buildIssueSection(params.issues)}
@@ -206,7 +250,7 @@ export async function sendTestEmail(to: string): Promise<void> {
 // 따로(1건씩) 보내 To 칸에 본인 주소만 보이도록 한다. 한 명에게 보내다 실패해도
 // 나머지 수신자에게는 계속 보낸다.
 export async function sendScanResultEmail(params: ScanResultEmailParams): Promise<void> {
-  if (params.to.length === 0 || params.matches.length === 0) return;
+  if (params.to.length === 0) return;
   const transporter = getTransporter();
   if (!transporter) {
     logger.warn(
@@ -214,7 +258,7 @@ export async function sendScanResultEmail(params: ScanResultEmailParams): Promis
     );
     return;
   }
-  const subject = `나라장터 검색결과_${params.dateLabel}일_${params.matches.length}건`;
+  const subject = buildScanResultSubject(params);
   const { included, skipped } = await fitAttachments(params.attachments);
   const html = buildHtml({ ...params, attachments: included }, skipped);
   // 첨부 포함 발송이 실패하면 첫 번째 첨부(엑셀)만 붙여 한 번 더 보낸다 —
@@ -247,4 +291,19 @@ export async function sendScanResultEmail(params: ScanResultEmailParams): Promis
       }
     }
   }
+}
+
+/**
+ * 결과 메일 수신 목록이 아니라 발신 계정의 주인(사이트 운영자 본인)에게만 한 통 보낸다.
+ * 받는 사람은 MAIL_USER 하나로 고정돼 있어 다른 사람에게 갈 수 없다. 실패하면 던진다(호출한 쪽이 기록).
+ */
+export async function sendMailToOwner(mail: {
+  subject: string;
+  html: string;
+  attachments: ScanResultEmailAttachment[];
+}): Promise<{ messageId: string; accepted: number }> {
+  const transporter = getTransporter();
+  if (!transporter || !MAIL_USER) throw Object.assign(new Error("메일 발신 계정이 설정되어 있지 않습니다."), { command: "CONN" });
+  const info = await transporter.sendMail({ from: MAIL_USER, to: MAIL_USER, ...mail });
+  return { messageId: info.messageId, accepted: info.accepted.length };
 }

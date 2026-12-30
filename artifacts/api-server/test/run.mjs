@@ -12,11 +12,12 @@ await mkdir(path.join(out, "dist"), { recursive: true });
 // 추출기는 묶인 파일 옆의 ../scripts를 찾는다(배포본과 같은 배치).
 await cp(path.join(root, "scripts"), path.join(out, "scripts"), { recursive: true });
 await build({
-  entryPoints: [path.join(root, "test/keyword-missed-boq.test.ts")],
+  entryPoints: { missed: path.join(root, "test/keyword-missed-boq.test.ts"), double: path.join(root, "test/double-check.test.ts") },
   bundle: true,
   platform: "node",
   format: "esm",
-  outfile: path.join(out, "dist/test.mjs"),
+  outdir: path.join(out, "dist"),
+  outExtension: { ".js": ".mjs" },
   external: ["pg-native", "@aws-sdk/*", "nodemailer", "*.node"],
   // build.mjs와 같은 머리말: CommonJS 패키지가 ESM 묶음 안에서도 돌게 한다.
   banner: {
@@ -29,7 +30,7 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);`,
   },
   logLevel: "error",
 });
-const result = spawnSync(process.execPath, ["--test", path.join(out, "dist/test.mjs")], {
+const result = spawnSync(process.execPath, ["--test", path.join(out, "dist/missed.mjs"), path.join(out, "dist/double.mjs")], {
   stdio: "inherit",
   // 데이터베이스에는 접속하지 않는다. 모듈이 주소가 있는지만 확인하므로 가짜 값을 준다.
   env: { ...process.env, NODE_ENV: "production", LOG_LEVEL: "error", DATABASE_URL: "postgres://test:test@127.0.0.1:1/test", TEST_FIXTURES: path.join(root, "test/fixtures") },

@@ -1,0 +1,138 @@
+// 이중 확인(2026-12-30 사용자 승인): 표를 칸으로 읽는 판정(boq-check → doc-rows → keyword-evidence)과 따로,
+// 첨부파일 글자에서 키워드를 찾아 결과와 비교한다.
+//
+// 11월 17일에 표 읽기가 "공종" 칸을 품명으로 잘못 읽기 시작했을 때, 부직포 행은 "다른 품목의 규격 칸" 같은
+// 그럴듯한 이유로 빠졌고 몇 주 동안 아무도 몰랐다. 그래서 여기서는 표 읽기 코드를 쓰지 않고, 표 읽기가 붙인
+// 이유도 칸을 어떻게 읽었는지에 달린 것은 믿지 않는다. 표 읽기가 통째로 고장 나도 이 비교는 그대로 남는다.
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { open } from "node:fs/promises";
+
+export interface CrossCheckInput {
+  filePath: string;
+  attachmentName: string;
+  segments: { text: string; itemContext?: string | null; section?: string | null }[];
+  keywords: readonly string[];
+  /** 표 읽기가 이 파일에서 하나라도 찾았거나(수량 확인 필요 포함) 못 읽었다고 이미 알렸는가. */
+  settled: boolean;
+  /** 표 읽기가 뺀 이유(있으면). */
+  excludedReason: string | null;
+}
+
+export interface CrossCheckResult {
+  /** suspect: 내역서 글자에는 수량까지 있는데 결과에 없음 / outside: 읽은 글에는 없고 파일 안에 글자만 있음 / mention: 단순 언급 / none: 글자 없음·이미 처리됨 */
+  kind: "suspect" | "outside" | "mention" | "none";
+  reason: string;
+}
+
+const NONE: CrossCheckResult = { kind: "none", reason: "" };
+const BOQ_NAME = /내\s*역|물\s*량|수\s*량|산\s*출/;
+const NOT_BOQ_NAME = /시방|양식|서식|안내|유의|작성\s*(?:요령|방법|프로그램)/;
+const SPREADSHEET = new Set([".xls", ".xlsx", ".xlsm", ".xlsb", ".cell"]);
+/** 칸을 어떻게 읽었는지와 상관없이 맞는 제외 이유(시트 종류·숨김·관급). 나머지 이유는 믿지 않고 다시 본다. */
+const TRUSTED_REASON = /^(?:관급자재|숨김|일위대가|단가표|내역서에서 쓰지 않는 호표)/;
+const AREA_UNIT = /^(?:㎡|m²|m2|M2|제곱미터)$/;
+const OTHER_UNIT = /^(?:㎥|m³|m3|M3|m|M|kg|KG|Kg|ton|TON|Ton|톤|t|EA|Ea|ea|개|매|장|본|롤|roll|ROLL|식|포|조|개소)$/;
+const NUMBER = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$|^\d+(?:\.\d+)?$/;
+/** 사용자 규칙: 총 1,000㎡ 이하는 찾지 않는다. */
+const MIN_AREA = 1000;
+
+const squeeze = (text: string) => text.normalize("NFC").replace(/\s+/g, "");
+const cellsOf = (line: string) =>
+  line
+    .split(/\s*\|\s*|\t+|\s+/)
+    .map((part) => part.replace(/^(?:R\d+C\d+|[A-Z]{1,3}\d+)=/, "").trim())
+    .filter(Boolean);
+
+/** 키워드 줄에 단위와 수량으로 볼 숫자가 있으면 그 줄의 단위 종류와 가장 큰 숫자. */
+export function quantityInLine(line: string): { area: boolean; max: number } | null {
+  const cells = cellsOf(line);
+  const area = cells.some((cell) => AREA_UNIT.test(cell));
+  if (!area && !cells.some((cell) => OTHER_UNIT.test(cell))) return null;
+  const numbers = cells.filter((cell) => NUMBER.test(cell)).map((cell) => Number(cell.replace(/,/g, "")));
+  const max = Math.max(0, ...numbers);
+  return max > 0 ? { area, max } : null;
+}
+
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/** 파일 하나를 글자로만 확인한다. */
+export function crossCheckText(input: Omit<CrossCheckInput, "filePath"> & { fileName: string }): CrossCheckResult {
+  const { attachmentName, fileName, segments, settled, excludedReason } = input;
+  if (settled) return NONE;
+  const needles = input.keywords.map(squeeze).filter(Boolean);
+  const lines = segments
+    .filter((segment) => segment.section !== "관급자재")
+    .map((segment) => segment.itemContext ?? segment.text)
+    .filter((line) => {
+      const flat = squeeze(line);
+      return needles.some((needle) => flat.includes(needle));
+    });
+  if (lines.length === 0) return NONE;
+  const names = [attachmentName, fileName];
+  const isBoqLike =
+    names.some((name) => BOQ_NAME.test(name) && !NOT_BOQ_NAME.test(name)) || SPREADSHEET.has(path.extname(fileName).toLowerCase());
+  if (!isBoqLike) return { kind: "mention", reason: "내역서가 아닌 문서에만 언급" };
+  if (excludedReason && TRUSTED_REASON.test(excludedReason)) return { kind: "mention", reason: excludedReason };
+  const quantities = [...new Set(lines)].flatMap((line) => {
+    const found = quantityInLine(line);
+    return found ? [{ line, ...found }] : [];
+  });
+  if (quantities.length === 0) return { kind: "mention", reason: excludedReason ?? "수량 없이 글자만 있음" };
+  // 줄마다 가장 큰 숫자를 다 더해도 1,000㎡가 안 되면 어떻게 읽어도 사용자 규칙으로 빠질 공고다.
+  if (quantities.every((q) => q.area) && quantities.reduce((sum, q) => sum + q.max, 0) <= MIN_AREA) {
+    return { kind: "mention", reason: "1,000㎡ 이하" };
+  }
+  const biggest = quantities.reduce((a, b) => (b.max > a.max ? b : a));
+  const text = clip(cellsOf(biggest.line).join(" "), 120);
+  return { kind: "suspect", reason: `${text}${excludedReason ? ` (표 읽기 판정: ${excludedReason})` : ""}` };
+}
+
+/** 파일 안의 날글자에 키워드가 있는가. 글자 추출이 시트나 쪽을 통째로 빠뜨렸는지 보기 위한 것이다. */
+export async function rawFileHasKeyword(filePath: string, keywords: readonly string[]): Promise<boolean> {
+  const needles = keywords.flatMap((keyword) => [Buffer.from(keyword, "utf8"), Buffer.from(keyword, "utf16le")]);
+  const overlap = Math.max(...needles.map((needle) => needle.length));
+  let tail = Buffer.alloc(0);
+  const feed = (chunk: Buffer): boolean => {
+    const joined = Buffer.concat([tail, chunk]);
+    tail = joined.subarray(Math.max(0, joined.length - overlap));
+    return needles.some((needle) => joined.includes(needle));
+  };
+  const handle = await open(filePath, "r");
+  let isZip = false;
+  try {
+    const head = Buffer.alloc(4);
+    await handle.read(head, 0, 4, 0);
+    isZip = head[0] === 0x50 && head[1] === 0x4b;
+    if (!isZip) {
+      for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) if (feed(chunk as Buffer)) return true;
+      return false;
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  // xlsx·xlsm·xlsb·hwpx는 ZIP이다. 풀면서 흘려 읽어 메모리를 쓰지 않는다.
+  return await new Promise<boolean>((resolve, reject) => {
+    const child = spawn("unzip", ["-p", filePath], { stdio: ["ignore", "pipe", "ignore"], timeout: 120_000 });
+    let found = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (!found && feed(chunk)) {
+        found = true;
+        child.kill();
+      }
+    });
+    child.on("error", reject);
+    child.on("close", () => resolve(found));
+  });
+}
+
+export async function crossCheckFile(input: CrossCheckInput): Promise<CrossCheckResult> {
+  const byText = crossCheckText({ ...input, fileName: path.basename(input.filePath) });
+  if (byText.kind !== "none" || input.settled || input.excludedReason) return byText;
+  // 추출한 글에는 없는데 내역서 파일 안에는 글자가 있으면, 시트를 통째로 빠뜨린 것일 수 있다.
+  const ext = path.extname(input.filePath).toLowerCase();
+  if (!SPREADSHEET.has(ext)) return NONE;
+  return (await rawFileHasKeyword(input.filePath, input.keywords))
+    ? { kind: "outside", reason: "읽은 시트에는 없고 파일 안에 글자만 있음(숨김 시트·단가표일 수 있음)" }
+    : NONE;
+}

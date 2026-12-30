@@ -18,17 +18,33 @@ import { listAwardedMatchesForRun } from "./matches-store";
 import { SCAN_ROOT } from "./scan-storage";
 import { takeScanIssues } from "./scan-issues";
 
-const JOB_NAME = "missed-boq-2026-12-30-b";
-const PERIODS: { start: string; end: string }[] = [
+export const JOB_NAME = "missed-boq-2026-12-30-b";
+export interface RecheckPeriod {
+  start: string;
+  end: string;
+  /** 그날 낙찰 목록이 덜 와서 아예 안 본 공고가 있다. 놓쳤을 만한 공고만이 아니라 전부 본다. */
+  full?: boolean;
+  /** 이 계정만(없으면 모두). */
+  adminId?: number;
+}
+export const PERIODS: RecheckPeriod[] = [
   { start: "2026-12-23", end: "2026-12-29" },
   { start: "2026-12-16", end: "2026-12-22" },
   { start: "2026-12-09", end: "2026-12-15" },
   { start: "2026-12-02", end: "2026-12-08" },
   { start: "2026-11-25", end: "2026-12-01" },
   { start: "2026-11-17", end: "2026-11-24" },
+  // 매일 검색 기록을 보니 소요량 판정을 넣은 11/4부터 이미 하루 6건에서 1~2건으로 줄어 있었다. 그때 검색분까지 넓힌다.
+  { start: "2026-11-10", end: "2026-11-16" },
+  { start: "2026-11-03", end: "2026-11-09" },
+  // 10/30(금)은 두 계정 모두 낙찰 목록이 0건, 12/18(금)은 2번 계정이 평소의 1/4만 받았다.
+  { start: "2026-10-30", end: "2026-10-31", full: true },
+  { start: "2026-12-18", end: "2026-12-18", full: true, adminId: 2 },
 ];
+export const stepKey = (period: RecheckPeriod, adminId: number) =>
+  `${period.start}~${period.end}${period.full ? "(전체)" : ""}#${adminId}`;
 /** 이 작업이 처음 돈 시각. 이 뒤에 이 작업이 만든 결과만 집계·정리한다. */
-const JOB_STARTED_AT = "2026-12-30T05:33:00Z";
+export const JOB_STARTED_AT = "2026-12-30T05:33:00Z";
 const RETRY_WAIT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 
@@ -48,7 +64,7 @@ export function wasLikelyUnread(attachmentName: string): boolean {
   return isSpreadsheetName(attachmentName) && !looksLikeBoqName(attachmentName);
 }
 
-async function finishedSteps(): Promise<Set<string>> {
+export async function ensureOneOffTable(): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS one_off_job_steps (
       job TEXT NOT NULL,
@@ -58,6 +74,10 @@ async function finishedSteps(): Promise<Set<string>> {
       PRIMARY KEY (job, step)
     )
   `);
+}
+
+export async function finishedSteps(): Promise<Set<string>> {
+  await ensureOneOffTable();
   const { rows } = await pool.query<{ step: string }>("SELECT step FROM one_off_job_steps WHERE job = $1", [JOB_NAME]);
   return new Set(rows.map((row) => row.step));
 }
@@ -106,23 +126,6 @@ async function logRecheckDetails(): Promise<void> {
   for (const row of rows) logger.info(row, "누락분 다시 검색: 공고별 근거");
 }
 
-/** 매일 검색에서 찾던 건수(건수 급감 알림의 기준을 실제 기록으로 정하기 위함). */
-async function logDailyHistory(): Promise<void> {
-  const { rows } = await pool.query<{ adminId: number; line: string }>(
-    `SELECT r.admin_user_id AS "adminId",
-            concat_ws(' ', to_char(r.started_at AT TIME ZONE 'Asia/Seoul', 'MM-DD Dy HH24:MI'), r.status, r.target_dates::text,
-                      '낙찰', r.awards_found, '후보', r.candidates_checked, '행', r.matches_found,
-                      '부직포공고', count(DISTINCT m.notice_number) FILTER (WHERE m.matched_keyword <> '사용자지정'),
-                      '제목공고', count(DISTINCT m.notice_number) FILTER (WHERE m.matched_keyword = '사용자지정')) AS line
-       FROM daily_scan_runs r LEFT JOIN awarded_matches m ON m.scan_run_id = r.id
-      WHERE r.trigger_type = 'schedule' GROUP BY r.id ORDER BY r.id`,
-  );
-  for (const adminId of new Set(rows.map((row) => row.adminId))) {
-    const lines = rows.filter((row) => row.adminId === adminId).map((row) => row.line);
-    for (let i = 0; i < lines.length; i += 30) logger.info({ adminId, lines: lines.slice(i, i + 30) }, "매일 검색 건수 기록");
-  }
-}
-
 export async function runMissedRecheck(): Promise<void> {
   const finished = await finishedSteps();
   // 첫 구간을 고쳐 가며 도는 동안 이 작업이 잘못 넣은 행(1,000㎡ 이하인데 단위를 못 알아본 135㎡, 산출서·1차분의
@@ -136,11 +139,22 @@ export async function runMissedRecheck(): Promise<void> {
     await markFinished("cleanup-2", { removed: removed.rowCount });
     logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 이 작업이 잘못 넣은 행 정리");
   }
+  // 앞선 판이 넣은 "수량 확인 필요" 행과 함께 들어갔다가 홀로 남은 61㎡ 행(총 61㎡라 사용자 규칙으로 빠질 공고).
+  if (!finished.has("cleanup-3")) {
+    const removed = await pool.query(
+      "DELETE FROM awarded_matches WHERE created_at >= $1 AND notice_number = 'R26BK01908760-000' AND quantity_text = '61 ㎡'",
+      [JOB_STARTED_AT],
+    );
+    await markFinished("cleanup-3", { removed: removed.rowCount });
+    logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 이 작업이 잘못 넣은 행 정리");
+  }
   await logRecheckSummary();
-  await logRecheckDetails();
-  await logDailyHistory();
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
-  const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
+  const steps = PERIODS.flatMap((period) =>
+    admins
+      .filter((admin) => period.adminId === undefined || period.adminId === admin.id)
+      .map((admin) => ({ period, adminId: admin.id, key: stepKey(period, admin.id) })),
+  )
     .filter((step) => !finished.has(step.key));
   if (steps.length === 0) return;
 
@@ -166,6 +180,7 @@ export async function runMissedRecheck(): Promise<void> {
         recheck: {
           awardCache,
           shouldCheck: (noticeNumber, detail) =>
+            step.period.full === true ||
             savedNotices.has(noticeNumber) || collectAttachments(detail).some((attachment) => wasLikelyUnread(attachment.name)),
         },
       });
@@ -183,6 +198,8 @@ export async function runMissedRecheck(): Promise<void> {
         unread: issues.filter((issue) => issue.kind === "unread").length,
         small: issues.filter((issue) => issue.kind === "small").length,
         excluded: issues.filter((issue) => issue.kind === "excluded").length,
+        suspect: issues.filter((issue) => issue.kind === "suspect").map((issue) => `${issue.noticeNumber} ${issue.fileName}: ${issue.reason}`).slice(0, 30),
+        outside: issues.filter((issue) => issue.kind === "outside").length,
       };
       logger.info({ step: step.key, attempt, ...result }, "누락분 다시 검색: 구간 끝");
       if (done.status === "cancelled") {
@@ -201,6 +218,7 @@ export async function runMissedRecheck(): Promise<void> {
   }
   logger.info({ added }, "누락분 다시 검색 완료");
   await logRecheckSummary();
+  await logRecheckDetails();
 }
 
 /** 서버가 요청을 받기 시작한 뒤 뒤에서 돈다. 실패해도 서버와 매일 검색에는 영향이 없다. */
