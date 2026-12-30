@@ -89,6 +89,23 @@ async function logRecheckSummary(): Promise<void> {
   }
 }
 
+/** 이 작업이 넣은 행을 공고마다 한 줄씩 근거와 함께 로그에 남긴다(부직포가 맞는지, 예전에 이미 나온 공고인지 확인용). */
+async function logRecheckDetails(): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT m.admin_user_id AS "adminId", m.notice_number AS "noticeNumber", max(m.notice_name) AS "noticeName",
+            json_agg(json_build_object('keyword', m.matched_keyword, 'quantity', m.quantity_text, 'file', m.attachment_file_name,
+                     'text', left(m.surrounding_text, 420)) ORDER BY m.id) AS items,
+            (SELECT json_agg(json_build_object('keyword', old.matched_keyword, 'quantity', old.quantity_text, 'at', old.created_at::date))
+               FROM awarded_matches old
+              WHERE old.admin_user_id = m.admin_user_id AND old.notice_number = m.notice_number AND old.created_at < $1) AS before
+       FROM awarded_matches m JOIN daily_scan_runs r ON r.id = m.scan_run_id
+      WHERE m.created_at >= $1 AND r.trigger_type = 'range' AND m.matched_keyword <> '사용자지정'
+      GROUP BY m.admin_user_id, m.notice_number ORDER BY min(m.id)`,
+    [JOB_STARTED_AT],
+  );
+  for (const row of rows) logger.info(row, "누락분 다시 검색: 공고별 근거");
+}
+
 export async function runMissedRecheck(): Promise<void> {
   const finished = await finishedSteps();
   // 첫 구간을 고쳐 가며 도는 동안 이 작업이 잘못 넣은 행(1,000㎡ 이하인데 단위를 못 알아본 135㎡, 산출서·1차분의
@@ -103,6 +120,7 @@ export async function runMissedRecheck(): Promise<void> {
     logger.info({ removed: removed.rowCount }, "누락분 다시 검색: 이 작업이 잘못 넣은 행 정리");
   }
   await logRecheckSummary();
+  await logRecheckDetails();
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const steps = PERIODS.flatMap((period) => admins.map((admin) => ({ period, adminId: admin.id, key: `${period.start}~${period.end}#${admin.id}` })))
     .filter((step) => !finished.has(step.key));
