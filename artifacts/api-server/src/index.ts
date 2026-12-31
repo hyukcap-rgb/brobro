@@ -11,6 +11,7 @@ import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
 import { startPendingLookups } from "./lib/pending-lookups";
 import { startMissedReport } from "./lib/missed-report";
+import { logRunViews } from "./lib/scan-run-view";
 
 // 요구사항(2026-09-14 사용자 요청: "테스트 메일 보내줘"): SEND_TEST_EMAIL_TO가
 // 설정되어 있으면 기동 시 1회 테스트 메일을 보낸다. 평소에는 이 환경변수가
@@ -128,6 +129,7 @@ ensureSchema()
   .then(() => startAttachmentCleanupScheduler())
   .then(() => startConstructionPeriodBackfill())
   .then(() => startPendingLookups())
+  .then(() => void logRunViews().catch((error) => logger.warn({ err: error }, "실행 기록 표시 확인 실패(무시)")))
   .then(() => startMissedReport())
   .then(() => maybeSendTestEmail())
   .then(async () => {

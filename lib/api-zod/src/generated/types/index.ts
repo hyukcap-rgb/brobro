@@ -40,6 +40,7 @@ export * from './listMatchesParams';
 export * from './listScansParams';
 export * from './loginInput';
 export * from './matchListResponse';
+export * from './scanPendingSummary';
 export * from './scanRun';
 export * from './scanRunListResponse';
 export * from './scanRunStatus';

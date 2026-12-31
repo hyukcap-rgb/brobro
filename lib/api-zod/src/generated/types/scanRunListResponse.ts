@@ -5,10 +5,12 @@
  * API specification
  * OpenAPI spec version: 0.1.0
  */
+import type { ScanPendingSummary } from './scanPendingSummary';
 import type { ScanRun } from './scanRun';
 
 export interface ScanRunListResponse {
   scans: ScanRun[];
   /** 전체 실행 기록 건수(페이지네이션용, 2026-09-13). */
   total: number;
+  pending?: ScanPendingSummary;
 }

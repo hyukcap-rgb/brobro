@@ -1011,6 +1011,12 @@ components:
           type: string
         finishedAt:
           type: ["string", "null"]
+        waitingCount:
+          type: number
+          description: 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.
+        recheck:
+          type: boolean
+          description: 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.
       required:
         - id
         - targetDates
@@ -1030,5 +1036,17 @@ components:
         total:
           type: number
           description: 전체 실행 기록 건수(페이지네이션용, 2026-09-13).
+        pending:
+          $ref: "#/components/schemas/ScanPendingSummary"
       required: [scans, total]
+    ScanPendingSummary:
+      type: object
+      properties:
+        waiting:
+          type: number
+          description: 다시 볼 차례를 기다리는 공고 수.
+        gaveUp:
+          type: number
+          description: 여러 번 실패해 그만둔 공고 수.
+      required: [waiting, gaveUp]
 

@@ -189,9 +189,9 @@ function CopyNoticeNumberButton({ value }: { value: string }) {
 // "완료"로 보여서 리드 누락을 알아채기 어려웠다. errorMessage가 있는데
 // status가 completed인 경우(=부분적으로만 확인됨)는 노란 "부분완료"로
 // 구분한다.
-function scanStatusBadge(scan: { status: string; errorMessage?: string | null }) {
+function scanStatusBadge(scan: { status: string; errorMessage?: string | null; waitingCount?: number }) {
   if (scan.status === "completed") {
-    if (scan.errorMessage) {
+    if (scan.errorMessage || scan.waitingCount) {
       return (
         <Badge variant="outline" className="gap-1 text-amber-700 border-amber-300 bg-amber-50">
           <AlertCircle className="h-3 w-3" /> 부분완료
@@ -229,7 +229,8 @@ function scanStatusBadge(scan: { status: string; errorMessage?: string | null })
 // 검색이 검색중으로 나와"): 실제로는 "지금 실행"(어제 낙찰분) 실행이었는데,
 // 실행 기록에 어떤 버튼으로 시작된 검색인지 표시가 없어 기간 검색이 날짜를
 // 잘못 잡은 것처럼 보였다. 실행 기록에 "구분"을 함께 보여준다.
-function scanTriggerLabel(triggerType: string): string {
+function scanTriggerLabel(triggerType: string, recheck?: boolean): string {
+  if (recheck) return "못 본 공고 다시 보기";
   if (triggerType === "schedule") return "자동(07시)";
   if (triggerType === "range") return "기간 지정";
   return "지금 실행";
@@ -1083,8 +1084,12 @@ export default function Matches() {
               <span className="inline-flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin text-primary" />
                 진행 중인 검색: 대상일 <b>{formatTargetDates(runningScan.targetDates)}</b>
-                <span className="text-muted-foreground">({scanTriggerLabel(runningScan.triggerType)})</span>
-                <span className="text-muted-foreground">— 끝나거나 중지해야 다른 검색을 시작할 수 있습니다.</span>
+                <span className="text-muted-foreground">({scanTriggerLabel(runningScan.triggerType, runningScan.recheck)})</span>
+                <span className="text-muted-foreground">
+                  {runningScan.recheck
+                    ? "— 다른 검색을 시작하면 스스로 비켜 줍니다."
+                    : "— 끝나거나 중지해야 다른 검색을 시작할 수 있습니다."}
+                </span>
               </span>
               <Button
                 variant="outline"
@@ -1157,6 +1162,26 @@ export default function Matches() {
               </Button>
             </div>
           ) : null}
+          {/* 2026-12-31 사용자 리포트("용량 제한으로 빨간색 글자가 다 떠있어"): 하루 조회 한도로 미뤄 둔 것은 오류가
+          아니라 차례를 기다리는 것이므로, 실행마다 빨갛게 적지 않고 지금 남은 건수를 여기 한 번만 알린다. */}
+          {scansQuery.data?.pending?.waiting ? (
+            <div className="flex items-start gap-2 rounded-md border bg-muted/30 px-3 py-2 text-sm">
+              <Clock className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
+              <span>
+                아직 확인하지 못한 공고가 <b>{scansQuery.data.pending.waiting.toLocaleString("ko-KR")}건</b> 있습니다. 나라장터
+                하루 조회 한도 때문에 나눠서 보는 중이며, 서버가 자동으로 이어서 확인합니다.
+              </span>
+            </div>
+          ) : null}
+          {scansQuery.data?.pending?.gaveUp ? (
+            <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+              <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
+              <span>
+                최근 7일 동안 {scansQuery.data.pending.gaveUp.toLocaleString("ko-KR")}건은 여러 번 시도해도 나라장터에서 자료를 받지
+                못했습니다.
+              </span>
+            </div>
+          ) : null}
           {scans.length === 0 ? (
             <div className="text-sm text-muted-foreground py-4 text-center">실행 기록이 없습니다.</div>
           ) : (
@@ -1186,7 +1211,7 @@ export default function Matches() {
                           </PopoverTrigger>
                           <PopoverContent className="w-72 text-xs text-muted-foreground">
                             낙찰 건수보다 적을 수 있습니다. 최소 공사 규모 미달인 건은 상세 조회 자체를 건너뛰고,
-                            그 외 공공데이터포털 API 한도초과 등으로 조회하지 못한 건은 "오류" 칸에 표시됩니다.
+                            나라장터 하루 조회 한도 때문에 못 본 건은 서버가 자동으로 다시 확인합니다.
                           </PopoverContent>
                         </Popover>
                       </span>
@@ -1223,7 +1248,7 @@ export default function Matches() {
                           ) : null}
                         </div>
                       </TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">{scanTriggerLabel(scan.triggerType)}</TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">{scanTriggerLabel(scan.triggerType, scan.recheck)}</TableCell>
                       <TableCell className="text-xs">{formatTargetDates(scan.targetDates)}</TableCell>
                       <TableCell>{scan.awardsFound}</TableCell>
                       <TableCell>{scan.candidatesChecked}</TableCell>
@@ -1254,10 +1279,19 @@ export default function Matches() {
                       </TableCell>
                       <TableCell className="text-xs whitespace-nowrap">{formatDateTime(scan.startedAt)}</TableCell>
                       <TableCell className="max-w-xs text-xs">
-                        {scan.errorMessage ? (
-                          <span className={scan.status === "cancelled" ? "text-muted-foreground" : "text-destructive"}>
-                            {scan.errorMessage}
-                          </span>
+                        {scan.errorMessage || scan.waitingCount ? (
+                          <>
+                            {scan.waitingCount ? (
+                              <span className="block text-muted-foreground">
+                                {scan.waitingCount.toLocaleString("ko-KR")}건은 자동 다시 보기로 넘김
+                              </span>
+                            ) : null}
+                            {scan.errorMessage ? (
+                              <span className={scan.status === "cancelled" ? "text-muted-foreground" : "text-destructive"}>
+                                {scan.errorMessage}
+                              </span>
+                            ) : null}
+                          </>
                         ) : scan.candidatesChecked < scan.awardsFound ? (
                           <span className="text-muted-foreground">
                             {scan.awardsFound - scan.candidatesChecked}건은 최소 공사 규모 미달로 상세 조회를

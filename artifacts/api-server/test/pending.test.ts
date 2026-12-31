@@ -15,6 +15,7 @@ import { awardListDays, awardNoticeNumber, buildDateRange, fetchAwardsForDate, l
 import { buildHtml } from "../src/lib/mailer";
 import { planDays, prefetchNotices } from "../src/lib/notice-bulk";
 import { isBacklogTime } from "../src/lib/pending-lookups";
+import { splitRunMessage, viewOfRun } from "../src/lib/scan-run-view";
 
 const LIMITED = JSON.stringify({
   OpenAPI_ServiceResponse: { cmmMsgHeader: { errMsg: "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR", returnReasonCode: "22" } },
@@ -206,4 +207,23 @@ test("서버가 뜰 때 도는 정리가 '수량 확인 필요' 공고를 지우
   const cleanups = sql.split("DELETE FROM awarded_matches").slice(1).filter((part) => part.slice(0, 400).includes("!~ '^[0-9]'"));
   assert.equal(cleanups.length, 1);
   assert.ok(cleanups[0]!.slice(0, 400).includes(`quantity_text <> '${UNDECIDED_QUANTITY_TEXT}'`));
+});
+
+test("실행 기록: 한도 때문에 미뤄 둔 것은 오류로 보이지 않고, 진짜 오류는 남는다", () => {
+  const now = "나라장터에서 상세나 첨부 목록을 받지 못해 395건을 아직 확인하지 못했습니다(하루 호출 한도 초과). 남겨 두었다가 한도가 풀리면 자동으로 다시 봅니다. 나라장터에서 받지 못한 자료 2개 — 직접 확인해 주세요: 공고 상세(호출 한도 초과) 395건, 공사 낙찰 목록(2026-12-30 등록분)";
+  const before = "공공데이터포털(data.go.kr) 일일 호출 한도 초과로 129건의 공고 상세를 확인하지 못했습니다. 보통 자정(KST) 이후 한도가 초기화되니 내일 다시 확인해 주세요.";
+  const unread = "못 읽은 내역서 1개 — 직접 확인해 주세요: R26BK01859874-000 내역서.xls(암호가 걸림)";
+  assert.deepEqual(splitRunMessage(now), { waitingCount: 395, errorMessage: null });
+  assert.deepEqual(splitRunMessage(before), { waitingCount: 129, errorMessage: null });
+  assert.deepEqual(splitRunMessage(`${now} / ${unread}`), { waitingCount: 395, errorMessage: unread });
+  assert.deepEqual(splitRunMessage(`${before} ${unread}`), { waitingCount: 129, errorMessage: unread });
+  assert.deepEqual(splitRunMessage(unread), { waitingCount: 0, errorMessage: unread });
+  const other = "나라장터에서 받지 못한 자료 1개 — 직접 확인해 주세요: LH 목록";
+  assert.deepEqual(splitRunMessage(other), { waitingCount: 0, errorMessage: other });
+
+  const restarted = { status: "failed", errorMessage: "서버 재시작으로 스캔이 중단되었습니다.", targetDates: ["2026-12-29"] };
+  assert.equal(viewOfRun(restarted, false).status, "failed", "매일 검색이 끊긴 것은 실패다");
+  assert.equal(viewOfRun(restarted, true).status, "cancelled", "다시 보기는 스스로 이어 간다");
+  assert.equal(viewOfRun({ status: "failed", errorMessage: before, targetDates: ["2026-12-29"] }, false).errorMessage, before);
+  assert.equal(viewOfRun({ status: "completed", errorMessage: before, targetDates: ["2026-09-10"] }, false).errorMessage, before, "다시 보기로 넘기지 않은 옛 실행");
 });

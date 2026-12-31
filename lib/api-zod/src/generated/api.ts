@@ -197,9 +197,15 @@ export const ListScansResponse = zod.object({
   "matchesFound": zod.number(),
   "errorMessage": zod.string().nullish(),
   "startedAt": zod.string(),
-  "finishedAt": zod.string().nullish()
+  "finishedAt": zod.string().nullish(),
+  "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })),
-  "total": zod.number().describe('전체 실행 기록 건수(페이지네이션용, 2026-09-13).')
+  "total": zod.number().describe('전체 실행 기록 건수(페이지네이션용, 2026-09-13).'),
+  "pending": zod.object({
+  "waiting": zod.number().describe('다시 볼 차례를 기다리는 공고 수.'),
+  "gaveUp": zod.number().describe('여러 번 실패해 그만둔 공고 수.')
+}).optional()
 })
 
 
@@ -220,7 +226,9 @@ export const GetScanResponse = zod.object({
   "matchesFound": zod.number(),
   "errorMessage": zod.string().nullish(),
   "startedAt": zod.string(),
-  "finishedAt": zod.string().nullish()
+  "finishedAt": zod.string().nullish(),
+  "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 
 
@@ -241,7 +249,9 @@ export const CancelScanResponse = zod.object({
   "matchesFound": zod.number(),
   "errorMessage": zod.string().nullish(),
   "startedAt": zod.string(),
-  "finishedAt": zod.string().nullish()
+  "finishedAt": zod.string().nullish(),
+  "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 
 
@@ -267,7 +277,9 @@ export const TriggerScanResponse = zod.object({
   "matchesFound": zod.number(),
   "errorMessage": zod.string().nullish(),
   "startedAt": zod.string(),
-  "finishedAt": zod.string().nullish()
+  "finishedAt": zod.string().nullish(),
+  "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 
 

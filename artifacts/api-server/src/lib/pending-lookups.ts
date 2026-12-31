@@ -158,7 +158,7 @@ export async function runPendingOnce(): Promise<void> {
 // 낙찰분부터 본다. 공고가 오래된 낙찰 건은 처음부터 계속 빠졌기 때문이다(daily-scan.ts의 2026-12-31 설명). 상세와 첨부
 // 목록을 이미 받은 공고는 그때 확인했으므로 뺀다.
 export const SEED_JOB = "pending-seed-2026-12-31";
-const SEED_FROM = "2026-09-14";
+export const SEED_FROM = "2026-09-14";
 const SEED_TO = "2026-12-30";
 /** 이날부터는 매일 검색이 못 본 것이라 다음 결과 메일에 넣는다. 그 전은 모음 엑셀로 보낸다. */
 export const DAILY_FROM = "2026-12-30";

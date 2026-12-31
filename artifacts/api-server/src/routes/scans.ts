@@ -9,12 +9,14 @@ import {
   ScanAlreadyRunningError,
 } from "../lib/daily-scan";
 import { logger } from "../lib/logger";
+import { pendingSummary, recheckRunIds, viewOfRun } from "../lib/scan-run-view";
 
 const router: IRouter = Router();
 
-function serializeRun(run: Awaited<ReturnType<typeof listScanRuns>>["scans"][number]) {
+function serializeRun(run: Awaited<ReturnType<typeof listScanRuns>>["scans"][number], recheck = false) {
   return {
     ...run,
+    ...viewOfRun(run, recheck),
     startedAt: run.startedAt.toISOString(),
     finishedAt: run.finishedAt ? run.finishedAt.toISOString() : null,
   };
@@ -29,7 +31,8 @@ router.get("/scans", async (req, res) => {
   const limit = params.success ? params.data.limit : undefined;
   const offset = params.success ? params.data.offset : undefined;
   const { scans, total } = await listScanRuns(req.session.userId!, limit, offset);
-  res.json({ scans: scans.map(serializeRun), total });
+  const [recheck, pending] = await Promise.all([recheckRunIds(scans.map((run) => run.id)), pendingSummary(req.session.userId!)]);
+  res.json({ scans: scans.map((run) => serializeRun(run, recheck.has(run.id))), total, pending });
 });
 
 // 요구사항(2026-09-10 사용자 요청: "우선 지금 test로 되어있는 결과값들은 모두
@@ -58,7 +61,7 @@ router.get("/scans/:id", async (req, res) => {
     res.status(404).json({ error: "실행 기록을 찾을 수 없습니다." });
     return;
   }
-  res.json(serializeRun(run));
+  res.json(serializeRun(run, (await recheckRunIds([run.id])).has(run.id)));
 });
 
 // 즉시 실행 요청은 실행 기록만 만들어 바로 202로 응답하고, 실제 스캔(첨부파일 다운로드/

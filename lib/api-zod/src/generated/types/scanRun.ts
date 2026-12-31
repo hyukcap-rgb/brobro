@@ -21,4 +21,8 @@ export interface ScanRun {
   startedAt: string;
   /** @nullable */
   finishedAt?: string | null;
+  /** 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수. */
+  waitingCount?: number;
+  /** 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가. */
+  recheck?: boolean;
 }

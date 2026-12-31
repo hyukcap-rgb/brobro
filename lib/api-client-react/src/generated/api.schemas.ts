@@ -493,12 +493,24 @@ export interface ScanRun {
   startedAt: string;
   /** @nullable */
   finishedAt?: string | null;
+  /** 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수. */
+  waitingCount?: number;
+  /** 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가. */
+  recheck?: boolean;
+}
+
+export interface ScanPendingSummary {
+  /** 다시 볼 차례를 기다리는 공고 수. */
+  waiting: number;
+  /** 여러 번 실패해 그만둔 공고 수. */
+  gaveUp: number;
 }
 
 export interface ScanRunListResponse {
   scans: ScanRun[];
   /** 전체 실행 기록 건수(페이지네이션용, 2026-09-13). */
   total: number;
+  pending?: ScanPendingSummary;
 }
 
 export type ListMatchesParams = {
