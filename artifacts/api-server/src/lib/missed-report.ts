@@ -1,20 +1,22 @@
 // 놓쳤던 부직포 공고 모음(2026-12-30 사용자 요청: "지금까지 놓친 부직포를 내일 모두 모아서 하나의 파일로 만들어서
-// 내 메일로 보내"). 누락분 다시 검색(missed-recheck.ts)이 새로 찾은 공고를 엑셀 하나로 만들어 2026-12-31 오전에
-// 사이트 운영자 본인에게 한 번만 보낸다. 결과 메일 수신 목록으로는 보내지 않는다.
+// 내 메일로 보내"). 12/31 11:31에 113건을 보냈지만, 하루 호출 한도 때문에 못 본 공고가 남아 있었다. 남은 공고를 다 본 뒤
+// (pending-lookups.ts) 처음 것까지 합친 최종본을 사이트 운영자 본인에게 한 번만 보낸다. 결과 메일 수신 목록으로는 보내지
+// 않는다.
 import { rm } from "node:fs/promises";
-import { adminUsersTable, db, pool } from "@workspace/db";
+import { pool } from "@workspace/db";
 import { UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { logger } from "./logger";
 import { sendMailToOwner } from "./mailer";
-import { ensureOneOffTable, finishedSteps, JOB_STARTED_AT, PERIODS, stepKey } from "./missed-recheck";
+import { seedFinished } from "./pending-lookups";
+import { ensureOneOffTable, pendingCounts } from "./pending-store";
 import { writeXlsx, type XlsxCell, type XlsxSheet } from "./xlsx-writer";
 
-const REPORT_JOB = "missed-report-2026-12-31";
-/** 07시 자동 검색(보통 07:20쯤 끝남)이 지난 뒤부터 보낸다. */
-const SEND_FROM = new Date("2026-12-31T09:30:00+09:00");
-/** 다시 검색이 덜 끝났으면 이때까지 기다리고, 그래도 안 끝나면 빠진 기간을 적어 보낸다. */
-const SEND_ANYWAY = new Date("2026-12-31T11:30:00+09:00");
-const GIVE_UP = new Date("2027-01-02T00:00:00+09:00");
+/** 누락분 다시 검색을 시작한 시각. 이 뒤에 다시 검색이 만든 결과만 모은다. */
+const JOB_STARTED_AT = "2026-12-30T05:33:00Z";
+const FIRST_REPORT_JOB = "missed-report-2026-12-31";
+const REPORT_JOB = "missed-report-final";
+/** 그때까지 다 못 보면 남은 건수를 적어 보낸다. */
+const SEND_ANYWAY = new Date("2027-01-08T09:30:00+09:00");
 const CHECK_MS = 5 * 60 * 1000;
 const MIN_AREA = 1000;
 
@@ -37,6 +39,8 @@ export interface MissedRow {
   knownBefore: boolean;
   /** 다시 검색 전에 제목 키워드("사용자지정")로만 나와 있었는가. */
   titleOnlyBefore: boolean;
+  /** 12/31에 보낸 첫 모음에 없던 결과인가. */
+  addedLater: boolean;
 }
 
 export interface MissedNotice {
@@ -133,6 +137,7 @@ export function buildReportSheets(notices: MissedNotice[]): XlsxSheet[] {
     ["내역서 파일", 34, (n) => [...new Set(n.rows.map((row) => row.fileName ?? "").filter(Boolean))].join("\n")],
     ["내역서 위치", 22, (n) => n.places.join("\n")],
     ["전에는", 18, (n) => (n.rows.every((row) => row.knownBefore) ? "부직포로 나옴" : n.rows.some((row) => row.titleOnlyBefore) ? "제목 키워드로만 나옴" : "안 나옴")],
+    ["12/31 모음에", 14, (n) => (n.rows.every((row) => row.addedLater) ? "없었음(새로 추가)" : "있었음")],
     ["공고번호", 20, (n) => n.rows[0]!.noticeNumber],
     ["검색 계정", 12, (n) => [...new Set(n.rows.map((row) => row.username))].join(", ")],
   ];
@@ -161,52 +166,43 @@ export async function loadMissedRows(): Promise<MissedRow[]> {
             EXISTS (SELECT 1 FROM awarded_matches o WHERE o.admin_user_id = m.admin_user_id AND o.notice_number = m.notice_number AND o.created_at < $1
                        AND o.matched_keyword <> '사용자지정') AS "knownBefore",
             EXISTS (SELECT 1 FROM awarded_matches o WHERE o.admin_user_id = m.admin_user_id AND o.notice_number = m.notice_number AND o.created_at < $1
-                       AND o.matched_keyword = '사용자지정') AS "titleOnlyBefore"
+                       AND o.matched_keyword = '사용자지정') AS "titleOnlyBefore",
+            m.created_at > COALESCE((SELECT finished_at FROM one_off_job_steps WHERE job = $2 AND step = 'mail'), 'infinity') AS "addedLater"
        FROM awarded_matches m
        JOIN daily_scan_runs r ON r.id = m.scan_run_id
        JOIN admin_users u ON u.id = m.admin_user_id
       WHERE m.created_at >= $1 AND r.trigger_type = 'range' AND m.matched_keyword <> '사용자지정'
         AND left(m.award_date, 10) <= '2026-12-29'
       ORDER BY m.id`,
-    [JOB_STARTED_AT],
+    [JOB_STARTED_AT, FIRST_REPORT_JOB],
   );
   return rows.map((row) => ({ ...row, awardAmount: row.awardAmount === null ? null : Number(row.awardAmount) }));
 }
 
-async function missingPeriods(): Promise<string[]> {
-  const finished = await finishedSteps();
-  const admins = await db.select({ id: adminUsersTable.id, username: adminUsersTable.username }).from(adminUsersTable);
-  return PERIODS.flatMap((period) =>
-    admins
-      .filter((admin) => period.adminId === undefined || period.adminId === admin.id)
-      .filter((admin) => !finished.has(stepKey(period, admin.id)))
-      .map((admin) => `${period.start} ~ ${period.end}${period.onlyMissingLookup ? " 중 나라장터에서 상세를 못 받은 공고" : ""} (${admin.username} 계정)`),
-  );
-}
-
 const escapeHtml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export function buildReportMail(notices: MissedNotice[], missing: string[]): { subject: string; html: string } {
+export function buildReportMail(notices: MissedNotice[], left: number): { subject: string; html: string } {
   const main = notices.filter((notice) => notice.aside === null);
+  const added = main.filter((notice) => notice.rows.every((row) => row.addedLater));
   const aside = notices.length - main.length;
   const area = Math.round(main.reduce((sum, notice) => sum + notice.totalArea, 0)).toLocaleString("ko-KR");
-  const top = main
+  const top = added
     .slice(0, 10)
     .map((n) => `<li>${escapeHtml(n.rows[0]!.noticeName ?? "")} · ${Math.round(n.totalArea).toLocaleString("ko-KR")}㎡ · ${escapeHtml(n.rows[0]!.bidderName ?? "-")}</li>`)
     .join("");
   return {
-    subject: `brog2b가 놓쳤던 부직포 공고 모음 ${main.length}건${missing.length > 0 ? " (일부 기간 제외)" : ""}`,
+    subject: `brog2b가 놓쳤던 부직포 공고 모음 최종 ${main.length}건(새로 추가 ${added.length}건)${left > 0 ? " (일부 미확인)" : ""}`,
     html: `<div style="font-family:sans-serif;font-size:14px;color:#222;">
-      <p>brog2b가 놓쳤던 부직포 공고 <b>${main.length}건</b>(총 ${area}㎡)을 엑셀 하나로 모았습니다.</p>
-      ${missing.length > 0 ? `<p style="color:#a11;"><b>아직 다시 검색하지 못한 기간이 있습니다.</b><br>${missing.map(escapeHtml).join("<br>")}</p>` : ""}
-      <p>낙찰일 2026-11-03~12-29와 10-30~31을 고친 프로그램으로 다시 검색했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 첫 시트에 넣었습니다.</p>
-      ${top ? `<p style="margin-bottom:4px;">수량이 큰 순서로 ${Math.min(10, main.length)}건입니다.</p><ol style="margin-top:0;">${top}</ol>` : ""}
+      <p>brog2b가 놓쳤던 부직포 공고 <b>${main.length}건</b>(총 ${area}㎡)을 엑셀 하나로 모은 최종본입니다. 12/31에 보낸 모음에 없던 공고가 <b>${added.length}건</b> 들어 있습니다.</p>
+      ${left > 0 ? `<p style="color:#a11;"><b>아직 확인하지 못한 공고가 ${left.toLocaleString("ko-KR")}건 있습니다.</b> 나라장터에서 상세나 첨부 목록을 받지 못했습니다.</p>` : ""}
+      <p>낙찰일 2026-10-30~31과 11-03~12-29를 고친 프로그램으로 다시 검색했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 첫 시트에 넣었습니다.</p>
+      ${top ? `<p style="margin-bottom:4px;">새로 추가된 공고 가운데 수량이 큰 ${Math.min(10, added.length)}건입니다.</p><ol style="margin-top:0;">${top}</ol>` : ""}
       ${aside > 0 ? `<p>1,000㎡ 이하로 계산되거나 수량이 확실하지 않은 ${aside}건은 "따로 확인" 시트에 이유와 함께 넣었습니다.</p>` : ""}
     </div>`,
   };
 }
 
-async function sendReport(missing: string[]): Promise<void> {
+async function sendReport(left: number): Promise<void> {
   // 보내기 전에 자리를 먼저 잡아, 서버가 다시 떠도 두 번 가지 않게 한다.
   const claimed = await pool.query(
     "INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, 'mail', $2) ON CONFLICT (job, step) DO NOTHING",
@@ -220,18 +216,18 @@ async function sendReport(missing: string[]): Promise<void> {
   try {
     const notices = groupMissedNotices(await loadMissedRows());
     const sheets = buildReportSheets(notices);
-    file = await writeXlsx(sheets, "missed_report");
-    const mail = buildReportMail(notices, missing);
+    file = await writeXlsx(sheets, "missed_report_final");
+    const mail = buildReportMail(notices, left);
     handedOver = true;
-    const sent = await sendMailToOwner({ ...mail, attachments: [{ filename: "brog2b_놓친_부직포_공고_모음.xlsx", path: file }] });
-    const result = { status: "sent", missed: sheets[0]!.rows.length, aside: sheets[1]!.rows.length, missing, ...sent };
+    const sent = await sendMailToOwner({ ...mail, attachments: [{ filename: "brog2b_놓친_부직포_공고_모음_최종.xlsx", path: file }] });
+    const result = { status: "sent", missed: sheets[0]!.rows.length, aside: sheets[1]!.rows.length, left, ...sent };
     await record(result);
-    logger.info(result, "놓친 부직포 모음 메일: 발송 완료");
+    logger.info(result, "놓친 부직포 모음 최종 메일: 발송 완료");
   } catch (error) {
     const command = (error as { command?: string }).command ?? "";
     // 서버가 받기 전에 끊긴 것이 분명할 때만 다시 보낸다. 본문을 넘긴 뒤의 오류는 이미 갔을 수 있어 멈춘다.
     const retry = !handedOver || /^(?:CONN|EHLO|HELO|STARTTLS|AUTH|MAIL FROM|RCPT TO)/i.test(command);
-    logger.error({ err: error, retry }, "놓친 부직포 모음 메일: 발송 실패");
+    logger.error({ err: error, retry }, "놓친 부직포 모음 최종 메일: 발송 실패");
     if (retry) await pool.query("DELETE FROM one_off_job_steps WHERE job = $1 AND step = 'mail'", [REPORT_JOB]);
     else await record({ status: "unknown", error: String(error).slice(0, 300) });
   } finally {
@@ -239,11 +235,11 @@ async function sendReport(missing: string[]): Promise<void> {
   }
 }
 
-/** 지금 보낼 때인가. */
-export function reportDecision(now: Date, missingCount: number, dailyScanRunning: boolean): "wait" | "send" | "stop" {
-  if (now >= GIVE_UP) return "stop";
-  if (now < SEND_FROM || dailyScanRunning) return "wait";
-  return missingCount === 0 || now >= SEND_ANYWAY ? "send" : "wait";
+/** 지금 보낼 때인가. 남은 것을 다 봤거나 기한이 지났을 때, 낮에만 보낸다. */
+export function reportDecision(now: Date, seeded: boolean, left: number, dailyScanRunning: boolean): "wait" | "send" {
+  const kstHour = (now.getUTCHours() + 9) % 24;
+  if (kstHour < 9 || kstHour >= 21 || dailyScanRunning) return "wait";
+  return (seeded && left === 0) || now >= SEND_ANYWAY ? "send" : "wait";
 }
 
 async function tick(): Promise<boolean> {
@@ -253,14 +249,12 @@ async function tick(): Promise<boolean> {
     [REPORT_JOB],
   );
   if (done.length > 0) {
-    if (done[0]!.result?.status !== "sent") logger.error(done[0]!.result, "놓친 부직포 모음 메일: 보냈는지 알 수 없음(메일함 확인 필요)");
+    if (done[0]!.result?.status !== "sent") logger.error(done[0]!.result, "놓친 부직포 모음 최종 메일: 보냈는지 알 수 없음(메일함 확인 필요)");
     return true;
   }
   const { rows: running } = await pool.query("SELECT 1 FROM daily_scan_runs WHERE status = 'running' AND trigger_type = 'schedule' LIMIT 1");
-  const missing = await missingPeriods();
-  const decision = reportDecision(new Date(), missing.length, running.length > 0);
-  if (decision === "stop") return true;
-  if (decision === "send") await sendReport(missing);
+  const { backlog } = await pendingCounts();
+  if (reportDecision(new Date(), await seedFinished(), backlog, running.length > 0) === "send") await sendReport(backlog);
   return false;
 }
 
@@ -270,17 +264,22 @@ export function startMissedReport(): void {
     try {
       finished = await tick();
     } catch (error) {
-      logger.error({ err: error }, "놓친 부직포 모음 메일: 확인 실패(5분 뒤 다시)");
+      logger.error({ err: error }, "놓친 부직포 모음 최종 메일: 확인 실패(5분 뒤 다시)");
     }
     if (!finished) setTimeout(() => void run(), CHECK_MS).unref();
   };
-  // 시작할 때 지금까지 모인 건수를 로그에 남겨, 보내기 전에 내용을 확인할 수 있게 한다.
-  void loadMissedRows()
+  // 시작할 때 지금까지 모인 것을 로그에 남겨, 보내기 전에 내용을 확인할 수 있게 한다.
+  void ensureOneOffTable()
+    .then(loadMissedRows)
     .then((rows) => {
       const notices = groupMissedNotices(rows);
       const line = (n: MissedNotice) => `${n.rows[0]!.noticeNumber} ${n.rows[0]!.noticeName}: ${n.totalArea}㎡${n.aside ? ` [${n.aside}]` : ""}`;
       logger.info(
-        { missed: notices.filter((n) => !n.aside).map(line), aside: notices.filter((n) => n.aside).map(line) },
+        {
+          missed: notices.filter((n) => !n.aside).length,
+          aside: notices.filter((n) => n.aside).length,
+          added: notices.filter((n) => !n.aside && n.rows.every((row) => row.addedLater)).map(line),
+        },
         "놓친 부직포 모음: 지금까지",
       );
     })

@@ -90,6 +90,8 @@ export interface ScanResultEmailParams {
   awardsFound?: number;
   /** 맨 위에 눈에 띄게 적을 경고(건수 급감, 검색 실패). */
   alerts?: string[];
+  /** 지난번에 못 봤다가 다시 확인해 찾은 공고 수(matches에 들어 있다). */
+  lateNotices?: number;
 }
 
 function escapeHtml(value: string): string {
@@ -188,6 +190,7 @@ export function buildHtml(params: ScanResultEmailParams, skipped: string[] = [])
           ? `${params.dateLabel}일 나라장터 낙찰공고 자동 검색에서 ${params.matches.length}건의 신규 공고를 찾았습니다.`
           : `${params.dateLabel}일 나라장터 낙찰공고 자동 검색에서 조건에 맞는 신규 공고가 없습니다.`
       }${params.awardsFound !== undefined ? ` (확인한 낙찰공고 ${params.awardsFound.toLocaleString("ko-KR")}건)` : ""}</p>
+      ${params.lateNotices ? `<p>이 가운데 ${params.lateNotices}건은 지난 자동 검색이 확인하지 못했다가 다시 확인해 찾은 공고입니다.</p>` : ""}
       ${
         params.matches.length > 0
           ? `<table style="border-collapse:collapse;margin-top:12px;"><thead><tr>${headerCells}</tr></thead><tbody>${rows}</tbody></table>`

@@ -9,7 +9,7 @@ import { sendTestEmail } from "./lib/mailer";
 import { requestBuffer, formatServiceKey, compactDate } from "./lib/bid-processing";
 import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
-import { startMissedRecheck } from "./lib/missed-recheck";
+import { startPendingLookups } from "./lib/pending-lookups";
 import { startMissedReport } from "./lib/missed-report";
 
 // 요구사항(2026-09-14 사용자 요청: "테스트 메일 보내줘"): SEND_TEST_EMAIL_TO가
@@ -127,7 +127,7 @@ ensureSchema()
   .then(() => startDailyScanScheduler())
   .then(() => startAttachmentCleanupScheduler())
   .then(() => startConstructionPeriodBackfill())
-  .then(() => startMissedRecheck())
+  .then(() => startPendingLookups())
   .then(() => startMissedReport())
   .then(() => maybeSendTestEmail())
   .then(async () => {

@@ -1,0 +1,178 @@
+// 회귀 테스트: 2026-12-31 사고. 밤사이 다시 검색이 "공사 상세" 하루 한도(1,000번)를 다 써서, 07시 자동 검색이 12/30
+// 낙찰분 771건을 보지 못하고도 "완료"로 끝났고 다시 보지도 않았다.
+import assert from "node:assert/strict";
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import { isDailyLimitResponse, mayUseForBacklog, operationOf, QuotaExceededError } from "../src/lib/api-quota";
+import { ATCH_FILES_KEY, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
+import { lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
+import { buildHtml } from "../src/lib/mailer";
+import { planDays, prefetchNotices } from "../src/lib/notice-bulk";
+import { isBacklogTime } from "../src/lib/pending-lookups";
+
+const LIMITED = JSON.stringify({
+  OpenAPI_ServiceResponse: { cmmMsgHeader: { errMsg: "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR", returnReasonCode: "22" } },
+});
+const CNSTWK = "getBidPblancListInfoCnstwk02";
+const ATCH = "getBidPblancListInfoAtchFileInfo02";
+process.env.DATA_GO_KR_SERVICE_KEY = "test";
+for (const name of ["HTTPS_PROXY", "https_proxy"]) delete process.env[name];
+
+/** 나라장터 대신 답하는 가짜 서버. 부른 주소를 적어 둔다. */
+function fakeServer(answer: (url: URL) => { status?: number; body: string }): { calls: string[]; restore: () => void } {
+  const original = https.request;
+  const calls: string[] = [];
+  (https as unknown as { request: unknown }).request = (url: URL, _options: unknown, done: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    request.destroy = () => undefined;
+    request.end = () => {
+      calls.push(String(url));
+      const { status = 200, body } = answer(url);
+      const incoming = Readable.from([Buffer.from(body)]) as Readable & Record<string, unknown>;
+      incoming.statusCode = status;
+      incoming.headers = {};
+      setImmediate(() => done(incoming));
+    };
+    return request;
+  };
+  syncBuiltinESMExports();
+  return {
+    calls,
+    restore: () => {
+      (https as unknown as { request: unknown }).request = original;
+      syncBuiltinESMExports();
+    },
+  };
+}
+const ok = (items: unknown[], totalCount = items.length) => JSON.stringify({ response: { header: { resultCode: "00" }, body: { items, totalCount } } });
+
+const lookup = (over: Partial<Parameters<typeof lookUpNotice>[0]>) =>
+  lookUpNotice({
+    cached: null,
+    fetchDetail: async () => ({ bidNtceNo: "R26BK00000001" }),
+    attachList: async (detail) => {
+      detail[ATCH_FILES_KEY] = [];
+      return true;
+    },
+    save: async () => undefined,
+    mayCallDetail: () => true,
+    mayCallAttachments: () => true,
+    ...over,
+  });
+
+test("상세나 첨부 목록을 못 받은 공고는 이유가 무엇이든 '못 봄'으로 돌려준다(조용히 넘어가지 않는다)", async () => {
+  assert.equal((await lookup({})).failed, null);
+  assert.equal((await lookup({ fetchDetail: async () => Promise.reject(new QuotaExceededError("한도")) })).failed, "quota");
+  assert.equal((await lookup({ fetchDetail: async () => Promise.reject(new Error("연결 회로 중지")) })).failed, "detail");
+  assert.equal((await lookup({ fetchDetail: async () => null })).failed, "detail");
+  assert.equal((await lookup({ attachList: async () => Promise.reject(new Error("HTTP 500")) })).failed, "attachments");
+  assert.equal((await lookup({ attachList: async () => Promise.reject(new QuotaExceededError("한도")) })).failed, "quota");
+  assert.equal((await lookup({ mayCallDetail: () => false })).failed, "quota", "아침 검색 몫을 남기려고 안 부른 것도 못 본 것이다");
+  assert.equal((await lookup({ cached: { bidNtceNo: "R26BK00000001" }, mayCallDetail: () => false })).failed, null, "이미 받은 상세는 다시 부르지 않는다");
+});
+
+test("나라장터 오류 응답을 '0건'으로 읽지 않는다", () => {
+  const read = (status: number, body: string) => readDataGoKrPayload({ status, body: Buffer.from(body) }, "시험");
+  assert.throws(() => read(429, LIMITED), QuotaExceededError);
+  assert.throws(() => read(200, LIMITED), QuotaExceededError);
+  assert.throws(() => read(500, "x"), /HTTP 500/);
+  assert.throws(() => read(200, "<html>점검</html>"), /JSON이 아닌/);
+  assert.throws(() => read(200, JSON.stringify({ response: { header: { resultCode: "07", resultMsg: "입력범위값 초과" } } })), /07/);
+  assert.throws(() => read(200, "{}"), /알 수 없는/);
+  assert.doesNotThrow(() => read(200, ok([])));
+  assert.equal(isDailyLimitResponse(429, "LIMITED_NUMBER_OF_SERVICE_REQUESTS_PER_SECOND_EXCEEDS_ERROR"), false, "초당 한도는 하루 한도가 아니다");
+});
+
+test("한도가 찬 기능은 그날 더 부르지 않고, 다른 기능은 계속 부른다", async () => {
+  const base = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02/";
+  const server = fakeServer((url) => (url.pathname.endsWith("Test1") ? { status: 429, body: LIMITED } : { body: ok([]) }));
+  try {
+    assert.equal((await requestBuffer(`${base}Test1?a=1`)).status, 429);
+    await assert.rejects(requestBuffer(`${base}Test1?a=2`), QuotaExceededError);
+    assert.equal((await requestBuffer(`${base}Test2?a=1`)).status, 200);
+    assert.equal(server.calls.length, 2);
+  } finally {
+    server.restore();
+  }
+  assert.equal(operationOf(`${base}${CNSTWK}?x=1`), CNSTWK);
+  assert.equal(operationOf("https://www.g2b.go.kr/file/1"), null);
+});
+
+test("다시 보기는 07시 자동 검색 몫을 남긴다", () => {
+  // 자동 검색은 공사 상세를 하루 400번 안팎 쓴다.
+  assert.equal(mayUseForBacklog({ ok: 399, limited: false }, CNSTWK, false), true);
+  assert.equal(mayUseForBacklog({ ok: 400, limited: false }, CNSTWK, false), false);
+  assert.equal(mayUseForBacklog({ ok: 899, limited: false }, CNSTWK, true), true);
+  assert.equal(mayUseForBacklog({ ok: 900, limited: false }, CNSTWK, true), false);
+  assert.equal(mayUseForBacklog({ ok: 0, limited: true }, CNSTWK, true), false);
+  assert.equal(mayUseForBacklog({ ok: 700, limited: false }, ATCH, false), false);
+
+  const at = (time: string) => new Date(`2027-01-04T${time}:00+09:00`);
+  assert.equal(isBacklogTime(at("00:02"), false, false), false);
+  assert.equal(isBacklogTime(at("00:06"), false, false), true);
+  assert.equal(isBacklogTime(at("05:30"), false, false), false, "자동 검색 전에 비켜 준다");
+  assert.equal(isBacklogTime(at("07:10"), false, true), false);
+  assert.equal(isBacklogTime(at("08:00"), false, false), false);
+  assert.equal(isBacklogTime(at("08:00"), true, false), true);
+  assert.equal(isBacklogTime(at("11:00"), false, false), true, "자동 검색이 끝났다는 표시가 없어도 언젠가는 한다");
+  assert.equal(isBacklogTime(at("23:55"), true, false), false);
+});
+
+test("규모 미달은 상세를 부르기 전에 빼고, 낙찰금액이 없거나 사용자지정 범위면 남긴다", () => {
+  const settings = { minBudgetAmount: 100, secondaryKeywords: [] as string[], secondaryMinAwardAmount: null, secondaryMaxAwardAmount: null };
+  const award = (over: object) => ({ bidwinnrNm: "가", fnlSucsfDate: "2026-12-30", sucsfbidAmt: "100", ...over });
+  const pick = (awards: object[], over = {}) =>
+    selectCandidates(awards.map(award), (key) => key === "2026-12-30", { ...settings, ...over }).candidates.length;
+  assert.equal(pick([{}, { sucsfbidAmt: "99" }, { sucsfbidAmt: "" }, { bidwinnrNm: "" }, { fnlSucsfDate: "2026-12-29" }]), 2);
+  assert.equal(pick([{ sucsfbidAmt: "99" }], { secondaryKeywords: ["조경"], secondaryMinAwardAmount: 50 }), 1);
+  assert.equal(pick([{ sucsfbidAmt: "99" }], { secondaryKeywords: ["조경"], secondaryMinAwardAmount: 1000 }), 0);
+});
+
+test("묶어 받기: 공고 수만큼이 아니라 며칠 치만 부르고, 하루치에 없던 공고는 '첨부 없음'으로 적지 않는다", async () => {
+  const id = (n: number) => `R26BK${String(1_900_000 + n).padStart(8, "0")}`;
+  const wanted = Array.from({ length: 40 }, (_, i) => `${id(i)}-000`);
+  const known = [0, 1].map((d) => ({ noticeNumber: `${id(d * 20 + 9)}-000`, day: `2026-12-0${d + 1}` }));
+  assert.deepEqual(planDays(wanted, known, 4).map((plan) => [plan.day, plan.notices.length]).sort(), [["2026-12-01", 20], ["2026-12-02", 20]]);
+  assert.deepEqual(planDays(wanted, [], 4), []);
+
+  const file = (n: number) => ({ bidNtceNo: id(n), bidNtceOrd: "000", atchSno: "1", atchFileUrl: `https://www.g2b.go.kr/f/${n}`, atchFileNm: "내역서.xlsx" });
+  const server = fakeServer((url) => {
+    const day = /inqryBgnDt=2026120(\d)/.exec(url.search)?.[1];
+    if (url.pathname.endsWith(ATCH)) {
+      const single = /bidNtceNo=R26BK(\d+)/.exec(url.search)?.[1];
+      if (single) return { body: ok([file(Number(single) - 1_900_000)]) };
+    }
+    const from = (Number(day) - 1) * 20;
+    const range = Array.from({ length: 20 }, (_, i) => from + i);
+    // 7번은 상세 목록에, 9번은 첨부 목록에 없다.
+    if (url.pathname.endsWith(CNSTWK)) return { body: ok(range.filter((n) => n !== 7).map((n) => ({ bidNtceNo: id(n), bidNtceOrd: "000", bidNtceDt: `2026-12-0${day} 10:00:00` }))) };
+    return { body: ok(range.filter((n) => n !== 9).map(file)) };
+  });
+  const saved = new Map<string, Record<string, unknown>>();
+  try {
+    const stats = await prefetchNotices("공사", wanted, {
+      load: async () => new Map(),
+      save: async (notice, detail) => void saved.set(notice, detail),
+      known: async () => known,
+    });
+    assert.deepEqual([stats.details, stats.attachments, stats.stopped], [39, 38, null]);
+    assert.equal(server.calls.length, 5, "상세 이틀 + 첨부 이틀 + 맞춰 보기 한 번");
+    assert.equal(saved.has(`${id(7)}-000`), false);
+    assert.equal(ATCH_FILES_KEY in saved.get(`${id(9)}-000`)!, false);
+    server.calls.length = 0;
+    const blocked = await prefetchNotices("공사", wanted, { load: async () => new Map(), save: async () => undefined, known: async () => known, mayCall: () => false });
+    assert.equal(blocked.details, 0);
+    assert.equal(server.calls.length, 0);
+  } finally {
+    server.restore();
+  }
+});
+
+test("결과 메일: 나중에 다시 확인해 찾은 공고가 들어 있으면 알린다", () => {
+  const match = { siteName: "가", noticeName: "가", demandAgency: null, bidderName: null, matchedKeyword: "부직포", quantityText: "2,000 ㎡", attachmentFileName: null };
+  const html = buildHtml({ to: [], dateLabel: "12/31", matches: [match], attachments: [], lateNotices: 1 });
+  assert.match(html, /이 가운데 1건은 지난 자동 검색이 확인하지 못했다가/);
+});

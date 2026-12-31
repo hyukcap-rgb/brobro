@@ -140,17 +140,17 @@ test("놓친 공고 모음: 1,000㎡ 넘는 새 공고만 첫 시트에, 나머�
   } finally {
     await rm(file, { force: true });
   }
-  const mail = buildReportMail(notices, ["2026-11-03 ~ 2026-11-09 (a 계정)"]);
-  assert.match(mail.subject, /4건 \(일부 기간 제외\)/);
-  assert.match(mail.html, /아직 다시 검색하지 못한 기간/);
+  const mail = buildReportMail(notices, 12);
+  assert.match(mail.subject, /4건\(새로 추가 0건\) \(일부 미확인\)/);
+  assert.match(mail.html, /아직 확인하지 못한 공고가 12건/);
 });
 
-test("놓친 공고 모음: 07시 검색이 끝난 뒤, 다시 검색이 끝나면 보낸다", () => {
-  const at = (time: string) => new Date(`2026-12-${time}:00+09:00`);
-  assert.equal(reportDecision(at("30T23:00"), 0, false), "wait");
-  assert.equal(reportDecision(at("31T09:30"), 0, true), "wait");
-  assert.equal(reportDecision(at("31T09:30"), 0, false), "send");
-  assert.equal(reportDecision(at("31T10:00"), 2, false), "wait");
-  assert.equal(reportDecision(at("31T11:30"), 2, false), "send");
-  assert.equal(reportDecision(new Date("2027-01-02T00:00:00+09:00"), 0, false), "stop");
+test("놓친 공고 모음 최종본: 남은 공고를 다 본 뒤 낮에, 늦어도 기한에는 보낸다", () => {
+  const at = (time: string) => new Date(`2027-01-${time}:00+09:00`);
+  assert.equal(reportDecision(at("03T10:00"), false, 0, false), "wait", "아직 채워 넣는 중");
+  assert.equal(reportDecision(at("03T10:00"), true, 5, false), "wait");
+  assert.equal(reportDecision(at("03T03:00"), true, 0, false), "wait", "밤에는 보내지 않는다");
+  assert.equal(reportDecision(at("03T10:00"), true, 0, true), "wait");
+  assert.equal(reportDecision(at("03T10:00"), true, 0, false), "send");
+  assert.equal(reportDecision(at("08T09:30"), true, 5, false), "send");
 });

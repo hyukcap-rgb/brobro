@@ -23,7 +23,7 @@ import { eq } from "drizzle-orm";
 import { db, businessContactCacheTable, govCorpCacheTable } from "@workspace/db";
 import { logger } from "./logger";
 import { kstToday } from "./kr-holidays";
-import { recordDataGoKrCall } from "./api-quota";
+import { assertOperationAvailable, isDailyLimitResponse, noteOperationResult, QuotaExceededError, recordDataGoKrCall } from "./api-quota";
 import {
   command,
   decodeXml,
@@ -588,7 +588,10 @@ export async function requestBuffer(url: string, timeoutMs = 45_000, redirects =
 }> {
   assertCircuitAvailable();
   // 공용 서비스키 호출량 집계(2026-10-19): 첫 요청만 센다(리다이렉트는 제외).
-  if (redirects === 0) recordDataGoKrCall(url);
+  if (redirects === 0) {
+    assertOperationAvailable(url);
+    recordDataGoKrCall(url);
+  }
   try {
     const response = await new Promise<{
       status: number;
@@ -655,6 +658,7 @@ export async function requestBuffer(url: string, timeoutMs = 45_000, redirects =
       return requestBuffer(new URL(location, url).toString(), timeoutMs, redirects + 1);
     }
     recordNetworkSuccess();
+    noteOperationResult(url, response.status, response.body);
     return response;
   } catch (error) {
     if (error instanceof CircuitOpenError) throw error;
@@ -870,6 +874,8 @@ export async function withRetry<T>(
       lastError = error;
       previousErrors.push(describeError(error));
       if (error instanceof CircuitOpenError) throw error;
+      // 하루 한도가 찼으면 다시 불러도 소용없다.
+      if (error instanceof QuotaExceededError) throw error;
       // 같은 파일은 다시 시도해도 똑같이 시간 초과되므로 재시도하지 않는다.
       if (error instanceof ExtractTimeoutError) throw error;
       if (attempts < maxAttempts) {
@@ -1587,6 +1593,7 @@ export async function fetchAttachmentFileList(
   ].filter(Boolean).join("&");
   const response = await requestBuffer(`${ATCH_FILE_API}?${query}`);
   const raw = response.body.toString("utf8");
+  if (isDailyLimitResponse(response.status, raw)) throw new QuotaExceededError("공공데이터포털 일일 호출 한도를 초과했습니다.");
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`첨부파일정보조회 API 응답 오류 (${response.status}): ${stripXml(raw).slice(0, 200)}`);
   }
@@ -1604,8 +1611,12 @@ export async function fetchAttachmentFileList(
     items = parseXmlItems(raw);
   }
   const wanted = Number.parseInt(String(bidNtceOrd), 10);
-  return items
-    .filter((item) => !item.bidNtceOrd || Number(item.bidNtceOrd) === wanted)
+  return attachmentFilesOf(items.filter((item) => !item.bidNtceOrd || Number(item.bidNtceOrd) === wanted));
+}
+
+/** 첨부파일 오퍼레이션의 행(한 공고 것)을 첨부 목록으로 바꾼다. */
+export function attachmentFilesOf(rows: Record<string, unknown>[]): { name: string; url: string; docType: string }[] {
+  return [...rows]
     .sort((a, b) => Number(a.atchSno ?? 0) - Number(b.atchSno ?? 0))
     .map((item) => ({
       url: decodeXml(String(item.atchFileUrl ?? "").trim()),
@@ -1613,6 +1624,29 @@ export async function fetchAttachmentFileList(
       docType: String(item.atchDocDivNm ?? "").trim(),
     }))
     .filter((entry) => entry.url);
+}
+
+/**
+ * 공공데이터 JSON 응답을 읽는다. HTTP 오류, 하루 한도 초과, 본문에 담긴 오류 코드를 모두 예외로 올린다.
+ * 예전에는 HTTP 200에 담긴 오류나 5xx가 "0건"으로 지나가 공고가 조용히 빠졌다.
+ */
+export function readDataGoKrPayload(response: { status: number; body: Buffer }, label: string): Record<string, unknown> {
+  const text = response.body.toString("utf8");
+  if (isDailyLimitResponse(response.status, text)) throw new QuotaExceededError("공공데이터포털 일일 호출 한도를 초과했습니다.");
+  if (response.status < 200 || response.status >= 300) throw new Error(`${label} 실패 (HTTP ${response.status}): ${stripXml(text).slice(0, 200)}`);
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new Error(`${label} 실패 (JSON이 아닌 응답): ${stripXml(text).slice(0, 200)}`);
+  }
+  const root = (payload.response ?? {}) as Record<string, unknown>;
+  const header = (root.header ?? {}) as Record<string, unknown>;
+  const code = String(header.resultCode ?? "").trim();
+  // 03은 "자료 없음"이라 오류가 아니다.
+  if (code && code !== "00" && code !== "03") throw new Error(`${label} 실패 (오류코드 ${code} ${String(header.resultMsg ?? "")})`);
+  if (!payload.response) throw new Error(`${label} 실패 (알 수 없는 응답): ${stripXml(text).slice(0, 200)}`);
+  return payload;
 }
 
 // 공고 상세에 첨부 정보가 없으면 첨부파일 오퍼레이션으로 받아 detail[ATCH_FILES_KEY]에

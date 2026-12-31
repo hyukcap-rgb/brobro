@@ -4,6 +4,7 @@ import { copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { and, desc, eq } from "drizzle-orm";
 import { db, dailyScanRunsTable, awardedMatchesTable, noticeDetailCacheTable, type DailyScanRun, type InsertAwardedMatch } from "@workspace/db";
 import {
+  BID_PUBLIC_INFO_BASE,
   lacksAttachmentList,
   requestBuffer,
   formatServiceKey,
@@ -16,6 +17,7 @@ import {
   extractZipRecursively,
   extractSegments,
   searchSegments,
+  readDataGoKrPayload,
   withRetry,
   describeError,
   extractSiteAddress,
@@ -27,8 +29,8 @@ import {
   type ExtractedSegment,
 } from "./bid-processing";
 import { fetchLhAwardsForDate, type LhBidItem } from "./lh-source";
-import { getAppSettings } from "./settings";
-import { kstToday, shiftKstDate, isKoreanHoliday, type KstDate } from "./kr-holidays";
+import { getAppSettings, type AppSettingsView } from "./settings";
+import { kstToday, shiftKstDate, isKoreanHoliday, isNonBusinessDay, type KstDate } from "./kr-holidays";
 import { SCAN_ROOT, resolveMatchAttachmentPath } from "./scan-storage";
 import { buildMatchesXlsx, groupMatchesByNotice, listAwardedMatchesForRun } from "./matches-store";
 import { sendScanResultEmail, type ScanResultEmailAttachment } from "./mailer";
@@ -40,6 +42,18 @@ import { checkBoqFile, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type BoqChec
 import { crossCheckFile, type CrossCheckResult } from "./cross-check";
 import { addScanIssue, clearScanIssues, describeIssuesForRun, loadScanIssues, saveScanIssues, type ScanIssue } from "./scan-issues";
 import { judgeVolume, loadVolumeUnits } from "./volume-alert";
+import { loadOperationUsage, QuotaExceededError } from "./api-quota";
+import { knownNoticeDays, loadCachedDetails, prefetchNotices } from "./notice-bulk";
+import {
+  isPendingRun,
+  listLateRuns,
+  markLateRunsMailed,
+  pendingCounts,
+  resolvePending,
+  savePending,
+  stopPendingRun,
+  type PendingOrigin,
+} from "./pending-store";
 
 // 요구사항(2026-09-28 사용자 요청: "이메일로 보내는것도 수량기준으로 정렬해서
 // 보내줘"): matches.tsx 화면의 기본 정렬을 수량 내림차순으로 바꾼 것과 같은
@@ -74,7 +88,7 @@ function collectAttachmentsByPriority(detail: Parameters<typeof collectAttachmen
 // 공용화한다).
 function isWithinSecondaryAwardRange(
   amount: number | null | undefined,
-  settings: Awaited<ReturnType<typeof getAppSettings>>,
+  settings: Pick<AppSettingsView, "secondaryMinAwardAmount" | "secondaryMaxAwardAmount">,
 ): boolean {
   return (
     amount != null &&
@@ -163,31 +177,8 @@ function isUniqueViolation(error: unknown): boolean {
   return cause?.code === "23505";
 }
 
-// 요구사항(2026-09-10 사용자 리포트: "부직포 매칭이 하나도 안됨 — 아까는 많았는데"):
-// 원인을 로그로 추적해보니 실제로는 버그가 아니라 data.go.kr(공공데이터포털)의
-// "일일 서비스 요청제한 횟수 초과"(LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR,
-// HTTP 429) 였다 — 공고 상세 조회가 전부 이 오류로 실패해 첨부파일 검색 자체를
-// 시작하지 못했다. 이 상태를 일반적인 "공고 상세 없음"과 구분해서 화면(오류 컬럼)에
-// 명확히 알려주기 위한 전용 에러 타입과 감지 함수.
-class QuotaExceededError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "QuotaExceededError";
-  }
-}
-
-function extractOpenApiErrorMessage(bodyText: string): string | null {
-  try {
-    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-    const envelope = parsed.OpenAPI_ServiceResponse as Record<string, unknown> | undefined;
-    const header = envelope?.cmmMsgHeader as Record<string, unknown> | undefined;
-    if (header?.errMsg) return String(header.errMsg);
-  } catch {
-    // 아래 XML 폴백으로 계속 진행.
-  }
-  const xmlMatch = /<errMsg>([^<]+)<\/errMsg>/i.exec(bodyText);
-  return xmlMatch ? xmlMatch[1] : null;
-}
+// 상세 조회가 하루 호출 한도 초과(LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR)로 막힌 것은 "공고 상세 없음"과
+// 구분한다(api-quota.ts의 QuotaExceededError). 2026-12-31부터 못 본 공고는 pending-lookups.ts에 남겨 다시 본다.
 
 // 요구사항(2026-09-11 사용자 재지적: "입찰,개찰,낙찰 3가지를 정확히 구분해야
 // 한다 — 자동검색이든 기간 지정 재검색이든 모든 검색의 기준은 낙찰일이다.
@@ -223,7 +214,7 @@ function extractDateKey(raw: unknown): string | null {
 // "기타"와 "민간"은 나라장터가 아니라 완전히 별도의 누리장터
 // (조달청_누리장터 민간입찰공고서비스/민간낙찰정보서비스) API 등록이 필요해서
 // 아직 연동하지 않았다 — settings.ts의 SUPPORTED_WORK_CATEGORIES 참고.
-type WorkSource = "물품" | "용역" | "공사";
+export type WorkSource = "물품" | "용역" | "공사";
 
 const WORK_SOURCE_ENDPOINTS: Record<WorkSource, { awardUrl: string; detailUrl: string }> = {
   공사: {
@@ -241,6 +232,7 @@ const WORK_SOURCE_ENDPOINTS: Record<WorkSource, { awardUrl: string; detailUrl: s
 };
 
 // 첨부파일정보조회(getBidPblancListInfoAtchFileInfo02)의 업무구분코드
+const ATTACHMENT_LIST_URL = `${BID_PUBLIC_INFO_BASE}/getBidPblancListInfoAtchFileInfo02`;
 const WORK_SOURCE_BSNS_DIV: Record<WorkSource, "1" | "3" | "5"> = { 물품: "1", 공사: "3", 용역: "5" };
 
 const CATEGORY_TO_SOURCE: Record<string, WorkSource> = {
@@ -250,7 +242,7 @@ const CATEGORY_TO_SOURCE: Record<string, WorkSource> = {
   공사: "공사",
 };
 
-function resolveWorkSources(workCategories: string[]): WorkSource[] {
+export function resolveWorkSources(workCategories: string[]): WorkSource[] {
   const sources = new Set<WorkSource>();
   for (const category of workCategories) {
     const source = CATEGORY_TO_SOURCE[category];
@@ -368,7 +360,7 @@ export async function computeTargetDatesWithGapFill(
   return dates;
 }
 
-async function fetchAwardsForDate(date: KstDate, source: WorkSource): Promise<Record<string, unknown>[]> {
+export async function fetchAwardsForDate(date: KstDate, source: WorkSource): Promise<Record<string, unknown>[]> {
   const key = process.env.DATA_GO_KR_SERVICE_KEY;
   if (!key) throw new Error("DATA_GO_KR_SERVICE_KEY가 설정되지 않았습니다.");
   const items: Record<string, unknown>[] = [];
@@ -385,10 +377,7 @@ async function fetchAwardsForDate(date: KstDate, source: WorkSource): Promise<Re
       "type=json",
     ].join("&");
     const response = await requestBuffer(`${WORK_SOURCE_ENDPOINTS[source].awardUrl}?${query}`);
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`낙찰 목록 조회 실패 (HTTP ${response.status}, ${source}, ${date.key})`);
-    }
-    const payload = JSON.parse(response.body.toString("utf8")) as Record<string, unknown>;
+    const payload = readDataGoKrPayload(response, `낙찰 목록 조회(${source}, ${date.key})`);
     const body = ((payload.response as Record<string, unknown>)?.body ?? {}) as Record<string, unknown>;
     items.push(...normalizeItems(payload));
     totalPages = Math.max(1, Math.ceil(Number(body.totalCount ?? 0) / 999));
@@ -413,50 +402,10 @@ async function fetchNoticeDetail(
     "type=json",
   ].join("&");
   const response = await requestBuffer(`${WORK_SOURCE_ENDPOINTS[source].detailUrl}?${query}`);
-  if (response.status < 200 || response.status >= 300) {
-    const bodyText = response.body.toString("utf8");
-    // 원인 진단용 임시 로그(2026-09-10): "상세 조회가 전부 0건" 문제의 원인을
-    // 밝히기 위해, HTTP 오류인 경우 상태코드와 응답 본문 일부를 남긴다.
-    logger.warn(
-      { bidNtceNo, source, status: response.status, bodyHead: bodyText.slice(0, 300) },
-      "일별 스캔[진단]: 공고 상세 조회 HTTP 오류",
-    );
-    const apiErrMsg = extractOpenApiErrorMessage(bodyText);
-    if (apiErrMsg === "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR") {
-      throw new QuotaExceededError("공공데이터포털 일일 호출 한도를 초과했습니다.");
-    }
-    return null;
-  }
-  const bodyText = response.body.toString("utf8");
-  let payload: Record<string, unknown>;
-  try {
-    payload = JSON.parse(bodyText) as Record<string, unknown>;
-  } catch (error) {
-    // 원인 진단용 임시 로그(2026-09-10): data.go.kr가 트래픽 초과 등으로 JSON이
-    // 아닌 XML/HTML 오류 응답을 HTTP 200으로 내려주는 경우가 있어, 파싱 실패
-    // 시에도 원인을 알 수 있도록 본문 일부를 남긴다.
-    logger.warn(
-      { bidNtceNo, source, bodyHead: bodyText.slice(0, 300) },
-      "일별 스캔[진단]: 공고 상세 조회 응답이 JSON이 아님",
-    );
-    throw error;
-  }
+  const payload = readDataGoKrPayload(response, `공고 상세 조회(${source}, ${bidNtceNo})`);
   const items = normalizeItems(payload);
   if (items.length === 0) {
-    // 원인 진단용 임시 로그(2026-09-10 사용자 리포트: "부직포 매칭이 하나도 안됨"):
-    // 상세 API가 HTTP 200 + 빈 items로 응답하는 경우(트래픽 초과 등 API 자체
-    // 오류를 본문에 담아 200으로 내려주는 케이스 포함)를 구분하기 위해 응답의
-    // header(resultCode/resultMsg 등)와 본문 일부를 남긴다.
-    const responseRoot = (payload.response ?? payload) as Record<string, unknown>;
-    logger.warn(
-      {
-        bidNtceNo,
-        source,
-        header: responseRoot.header ?? null,
-        bodyHead: bodyText.slice(0, 300),
-      },
-      "일별 스캔[진단]: 공고 상세 조회 결과가 0건",
-    );
+    logger.warn({ bidNtceNo, source }, "일별 스캔: 공고 상세 조회 결과가 0건");
   }
   const wanted = Number.parseInt(bidNtceOrd, 10);
   return items.find((item) => Number(item.bidNtceOrd) === wanted) ?? items[0] ?? null;
@@ -604,7 +553,13 @@ export async function recoverOrphanedScanRuns(): Promise<number> {
 // 요구사항(기간 검색, 2026-09-09 사용자 요청): 시작일~종료일(포함) 구간의 모든
 // 날짜를 대상으로 만든다. 사용자가 "검색 기간을 내가 설정하는거야"라고 명시적
 // 요청 — 기존에는 시작 날짜 하나만 받아 그 하루만 검색했다.
-function buildDateRange(startKey: string, endKey: string): KstDate[] {
+export function awardNoticeNumber(award: Record<string, unknown>): string | null {
+  const no = String(award.bidNtceNo ?? "").trim();
+  const ord = String(award.bidNtceOrd ?? "").trim();
+  return no && ord ? `${no}-${ord.padStart(3, "0")}` : null;
+}
+
+export function buildDateRange(startKey: string, endKey: string): KstDate[] {
   const dates: KstDate[] = [];
   let cursor = kstDateFromKey(startKey);
   const end = kstDateFromKey(endKey);
@@ -627,10 +582,34 @@ function buildDateRange(startKey: string, endKey: string): KstDate[] {
 
 // 스캔 실행 기록만 즉시 만들어 반환한다 (수동 트리거 API가 바로 202로 응답할 수
 // 있도록). 실제 스캔은 executeScanRun에서 진행되며 몇 분씩 걸릴 수 있다.
+async function waitForPendingRunToYield(adminUserId: number, timeoutMs: number): Promise<boolean> {
+  const running = async () => {
+    const [row] = await db
+      .select({ id: dailyScanRunsTable.id })
+      .from(dailyScanRunsTable)
+      .where(and(eq(dailyScanRunsTable.adminUserId, adminUserId), eq(dailyScanRunsTable.status, "running")))
+      .limit(1);
+    return row?.id ?? null;
+  };
+  const id = await running();
+  if (id === null) return true;
+  if (!isPendingRun(id)) return false;
+  stopPendingRun(id);
+  for (const until = Date.now() + timeoutMs; Date.now() < until; ) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const current = await running();
+    if (current === null) return true;
+    if (current !== id) return false;
+  }
+  return false;
+}
+
 export async function createPendingScanRun(
   triggerType: "schedule" | "manual",
   adminUserId: number,
   explicitDateRange?: { start: string; end: string },
+  options: { pendingWorker?: boolean } = {},
+  yielded = false,
 ): Promise<DailyScanRun> {
   const targetDates = explicitDateRange
     ? buildDateRange(explicitDateRange.start, explicitDateRange.end)
@@ -662,6 +641,10 @@ export async function createPendingScanRun(
       .returning();
   } catch (error) {
     if (isUniqueViolation(error)) {
+      // 못 본 공고를 다시 보는 중이면 그쪽이 비켜 준다. 매일 07시 자동 검색이 "이미 실행 중"으로 건너뛰어지면 안 된다.
+      if (!yielded && !options.pendingWorker && (await waitForPendingRunToYield(adminUserId, triggerType === "schedule" ? 10 * 60_000 : 25_000))) {
+        return createPendingScanRun(triggerType, adminUserId, explicitDateRange, options, true);
+      }
       throw new ScanAlreadyRunningError();
     }
     throw error;
@@ -670,18 +653,83 @@ export async function createPendingScanRun(
   return run;
 }
 
+type NoticeLookup = { fromCache: boolean } & (
+  | { failed: null; detail: Record<string, unknown> }
+  | { failed: "quota" | "detail" | "attachments"; error: unknown }
+);
+
+/**
+ * 공고 상세와 첨부 목록을 갖춘다. 하나라도 못 받으면 이유가 무엇이든 failed로 돌려주고, 부르는 쪽은 그 공고를 보관함에
+ * 남긴다. 예전에는 연결 장애나 한도 초과로 못 받은 공고가 "상세 없음", "첨부 없음"으로 지나갔다(2026-12-31).
+ */
+export async function lookUpNotice(io: {
+  cached: Record<string, unknown> | null;
+  fetchDetail: () => Promise<Record<string, unknown> | null>;
+  attachList: (detail: Record<string, unknown>) => Promise<boolean>;
+  save: (detail: Record<string, unknown>) => Promise<void>;
+  mayCallDetail: () => boolean;
+  mayCallAttachments: () => boolean;
+}): Promise<NoticeLookup> {
+  const fromCache = io.cached !== null;
+  const outOfCalls = () => new QuotaExceededError("오늘 쓸 수 있는 호출량을 다 씀");
+  let detail = io.cached;
+  try {
+    if (!detail) {
+      if (!io.mayCallDetail()) throw outOfCalls();
+      detail = (await withRetry(io.fetchDetail, 2)).value;
+      if (!detail) throw new Error("공고 상세가 0건으로 옴");
+      await io.save(detail);
+    }
+  } catch (error) {
+    return { fromCache, failed: error instanceof QuotaExceededError ? "quota" : "detail", error };
+  }
+  // 2026-11-03 조달청 공지: 첨부파일 URL이 공고 상세 응답에서 별도 오퍼레이션으로 분리됨. 상세에 첨부가 없으면
+  // 첨부파일 오퍼레이션으로 받아 붙이고 캐시를 갱신한다(구 API로 캐시된 상세는 추가 호출 없음).
+  const found = detail;
+  try {
+    if (lacksAttachmentList(found) && !io.mayCallAttachments()) throw outOfCalls();
+    if ((await withRetry(() => io.attachList(found), 2)).value) await io.save(found);
+  } catch (error) {
+    return { fromCache, failed: error instanceof QuotaExceededError ? "quota" : "attachments", error };
+  }
+  return { fromCache, failed: null, detail: found };
+}
+
 export interface ScanOptions {
-  /** 누락분 다시 검색(missed-recheck.ts): 이 조건에 맞는 공고만 첨부를 다시 읽는다. "사용자지정"·LH는 건너뛴다. */
-  recheck?: {
-    shouldCheck: (noticeNumber: string, detail: Record<string, unknown>) => boolean;
-    awardCache: Map<string, Record<string, unknown>[]>;
-    /** 상세나 첨부 목록을 아직 못 받은 공고만 본다. */
-    onlyMissingLookup?: boolean;
-    /** false면 공공데이터를 더 부르지 않는다(07시 자동 검색이 쓸 호출량을 남기기 위함). */
-    mayCallApi?: () => Promise<boolean>;
-    /** 상세나 첨부 목록을 못 받아 건너뛴 공고. */
-    onLookupFailed?: (noticeNumber: string) => void;
+  /**
+   * 못 본 공고 다시 보기(pending-lookups.ts): 낙찰 목록을 새로 받지 않고 남겨 둔 낙찰 건만 본다. LH는 건너뛴다.
+   */
+  pending?: {
+    origin: PendingOrigin;
+    awards: Partial<Record<WorkSource, Record<string, unknown>[]>>;
+    /** false인 기능은 더 부르지 않는다(07시 자동 검색이 쓸 호출량을 남기기 위함). */
+    mayCall: (url: string) => boolean;
+    /** true가 되면 남은 공고는 그대로 두고 끝낸다(자동 검색이나 사용자가 돌린 검색에 자리를 내줌). */
+    shouldStop: () => boolean;
   };
+}
+
+/**
+ * 낙찰자가 확정됐고 낙찰일이 찾는 날짜인 건 가운데, 낙찰금액만으로 "최소 공사 규모"에 못 미치는 것을 뺀다.
+ * 규모는 낙찰금액이 있으면 그것으로 정하므로(2026-09-24 요구사항) 상세를 받아도 결과가 같다. 상세를 받기 전에
+ * 빼서 하루 호출 한도를 아낀다. "사용자지정" 금액 범위에 드는 건은 제목으로 찾아야 하므로 남긴다.
+ */
+export function selectCandidates(
+  awards: Record<string, unknown>[],
+  isTargetDate: (dateKey: string) => boolean,
+  settings: Pick<AppSettingsView, "minBudgetAmount" | "secondaryKeywords" | "secondaryMinAwardAmount" | "secondaryMaxAwardAmount">,
+): { confirmed: Record<string, unknown>[]; candidates: Record<string, unknown>[] } {
+  const confirmed = awards.filter((item) => {
+    if (String(item.bidwinnrNm ?? "").trim().length === 0) return false;
+    const awardDateKey = extractDateKey(item.fnlSucsfDate);
+    return awardDateKey !== null && isTargetDate(awardDateKey);
+  });
+  const candidates = confirmed.filter((item) => {
+    const amount = Number(item.sucsfbidAmt ?? 0);
+    if (!amount || amount >= settings.minBudgetAmount) return true;
+    return settings.secondaryKeywords.length > 0 && isWithinSecondaryAwardRange(amount, settings);
+  });
+  return { confirmed, candidates };
 }
 
 // 요구사항(2026-09-11 사용자 재지적: "입찰,개찰,낙찰 3가지를 정확히 구분해야
@@ -770,22 +818,31 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
   }
 
   try {
+    await loadOperationUsage();
     for (const source of workSources) {
+      if (options.pending?.shouldStop()) break;
       const awardItems: Record<string, unknown>[] = [];
-      for (const date of fetchDates) {
+      for (const date of options.pending ? [] : fetchDates) {
         throwIfCancelled(run.id);
         try {
-          const cacheKey = `${source}|${date.key}`;
-          let items = options.recheck?.awardCache.get(cacheKey);
-          if (!items) {
-            items = await fetchAwardsForDate(date, source);
-            options.recheck?.awardCache.set(cacheKey, items);
-          }
+          const items = await fetchAwardsForDate(date, source);
+          // 평일인데 낙찰 목록이 한 건도 없으면 덜 받은 것이다(2026-10-30에 그렇게 그날 공고가 통째로 빠졌다).
+          if (items.length === 0 && targetDateSet.has(date.key) && !isNonBusinessDay(date)) throw new Error("평일인데 낙찰 목록이 0건");
           awardItems.push(...items);
         } catch (error) {
           // 업무구분 하나가 실패해도 나머지(예: 공사)는 계속 진행한다.
           logger.warn({ err: error, source, date: date.key }, "일별 스캔: 낙찰 목록 조회 실패");
-          // 목록을 못 받으면 그날 공고가 통째로 빠지는데 예전에는 로그에만 남았다.
+          // 목록을 못 받으면 그날 공고가 통째로 빠지는데 예전에는 로그에만 남았다. 남겨 두었다가 다시 받는다.
+          await savePending({
+            adminUserId: run.adminUserId,
+            key: `awards:${source}:${date.key}`,
+            kind: "awards",
+            source,
+            award: { openDate: date.key, targetDates: targetDateKeys },
+            awardDate: maxTargetKey,
+            origin: "daily",
+            error,
+          });
           addScanIssue(run.id, {
             kind: "awards",
             noticeNumber: `${source} ${date.key}`,
@@ -793,85 +850,71 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             fileName: "",
             reason: `${source} 낙찰 목록(${date.key} 개찰분)`,
           });
-          // 누락분 다시 검색은 한 번뿐이므로, 목록을 못 받은 채 "끝남"으로 적지 않게 실패로 돌려 다시 하게 한다.
-          if (options.recheck) throw error;
         }
       }
-      // 요구사항: 낙찰자가 확정되어 있고(bidwinnrNm), 그 낙찰일(fnlSucsfDate)이
-      // 실제로 찾고자 하는 날짜(targetDateSet)에 해당하는 건만 남긴다 — 개찰일
-      // 기준으로 넓게 훑어온 후보 중 "낙찰 된 건"만, 그것도 요청받은 낙찰일의
-      // 것만 걸러내는 단계 (키워드 검색은 이 다음 단계에서 진행 — "낙찰 된
-      // 건 >> 키워드가 있는 건" 순서).
-      const confirmedAwards = awardItems.filter((item) => {
-        if (String(item.bidwinnrNm ?? "").trim().length === 0) return false;
-        const awardDateKey = extractDateKey(item.fnlSucsfDate);
-        return awardDateKey !== null && targetDateSet.has(awardDateKey);
-      });
+      awardItems.push(...(options.pending?.awards[source] ?? []));
+      // 요구사항: 낙찰자가 확정되어 있고(bidwinnrNm), 그 낙찰일(fnlSucsfDate)이 실제로 찾고자 하는 날짜에 해당하는
+      // 건만 남긴다("낙찰 된 건 >> 키워드가 있는 건" 순서). 규모 미달은 상세를 받기 전에 뺀다.
+      const { confirmed: confirmedAwards, candidates } = selectCandidates(
+        awardItems,
+        (dateKey) => options.pending !== undefined || targetDateSet.has(dateKey),
+        settings,
+      );
       awardsFound += confirmedAwards.length;
+      funnel.skippedBudget += confirmedAwards.length - candidates.length;
+      // 상세와 첨부 목록을 하루치씩 묶어 미리 받아 둔다. 여기서 못 받은 것은 아래에서 한 건씩 받는다.
+      if (candidates.length > 0) {
+        const stats = await prefetchNotices(source, candidates.map(awardNoticeNumber).filter((key): key is string => key !== null), {
+          load: loadCachedDetails,
+          save: (noticeNumber, detail) => cacheNoticeDetail(noticeNumber, source, detail),
+          known: knownNoticeDays,
+          mayCall: options.pending?.mayCall,
+        });
+        logger.info({ runId: run.id, source, ...stats }, "일별 스캔: 공고 상세 묶어 받기");
+      }
 
-      // 예산(공사 규모) 사전 필터: 상세 조회는 비용이 크므로, 낙찰금액(통상 예산의
-      // 80~90%)으로 먼저 걸러낸다. 정확한 기준(bdgtAmt)은 상세 조회 후 다시 확인한다.
-      const cheapCandidates = confirmedAwards.filter((item) => {
-        const bidAmount = Number(item.sucsfbidAmt ?? 0);
-        if (!bidAmount) return true;
-        return bidAmount >= settings.minBudgetAmount * 0.5;
-      });
-
-      for (const award of cheapCandidates) {
+      for (const award of candidates) {
         const bidNtceNo = String(award.bidNtceNo ?? "").trim();
         const bidNtceOrd = String(award.bidNtceOrd ?? "").trim();
         if (!bidNtceNo || !bidNtceOrd) continue;
         throwIfCancelled(run.id);
         const noticeNumber = `${bidNtceNo}-${bidNtceOrd.padStart(3, "0")}`;
+        if (options.pending?.shouldStop()) break;
         candidatesChecked += 1;
+        // 상세나 첨부 목록을 못 받은 공고는 끝난 것으로 치지 않고 남겨 두었다가 스스로 다시 본다(2026-12-31).
+        const keepForLater = (error: unknown) =>
+          savePending({
+            adminUserId: run.adminUserId,
+            key: noticeNumber,
+            kind: "notice",
+            source,
+            award,
+            awardDate: extractDateKey(award.fnlSucsfDate) ?? maxTargetKey,
+            origin: options.pending?.origin ?? "daily",
+            error,
+          });
+        const mayLookUp = (url: string) => !options.pending || options.pending.mayCall(url);
 
-        let detail: Record<string, unknown> | null = await getCachedNoticeDetail(noticeNumber);
-        if (options.recheck) {
-          const missing = lacksAttachmentList(detail);
-          if (options.recheck.onlyMissingLookup && !missing) continue;
-          if (missing && options.recheck.mayCallApi && !(await options.recheck.mayCallApi())) {
-            funnel.quotaExceeded += 1;
-            options.recheck.onLookupFailed?.(noticeNumber);
-            continue;
-          }
-        }
-        if (detail) {
-          funnel.detailFromCache += 1;
-        } else {
-          try {
-            const lookup = await withRetry(() => fetchNoticeDetail(bidNtceNo, bidNtceOrd, source), 2);
-            detail = lookup.value;
-          } catch (error) {
-            if (error instanceof QuotaExceededError) {
-              funnel.quotaExceeded += 1;
-              options.recheck?.onLookupFailed?.(noticeNumber);
-              continue;
-            }
-            logger.warn({ err: error, noticeNumber, source }, "일별 스캔: 공고 상세 조회 실패");
-            continue;
-          }
-          if (detail) {
-            // 요구사항(2026-09-11 사용자 제안): 성공한 상세정보는 캐시에 저장해
-            // 다음 재확인/재실행 때 API를 다시 부르지 않게 한다.
-            await cacheNoticeDetail(noticeNumber, source, detail);
-          }
-        }
-        if (!detail) {
-          funnel.noDetail += 1;
+        // 요구사항(2026-09-11 사용자 제안): 성공한 상세정보는 캐시에 저장해 다음에 API를 다시 부르지 않게 한다.
+        const lookup = await lookUpNotice({
+          cached: await getCachedNoticeDetail(noticeNumber),
+          fetchDetail: () => fetchNoticeDetail(bidNtceNo, bidNtceOrd, source),
+          attachList: (found) => ensureAttachmentList(found, WORK_SOURCE_BSNS_DIV[source]),
+          save: (found) => cacheNoticeDetail(noticeNumber, source, found),
+          mayCallDetail: () => mayLookUp(WORK_SOURCE_ENDPOINTS[source].detailUrl),
+          mayCallAttachments: () => mayLookUp(ATTACHMENT_LIST_URL),
+        });
+        if (lookup.fromCache) funnel.detailFromCache += 1;
+        if (lookup.failed) {
+          if (lookup.failed === "quota") funnel.quotaExceeded += 1;
+          else if (lookup.failed === "detail") funnel.noDetail += 1;
+          else funnel.attachmentListFailed += 1;
+          if (lookup.failed !== "quota") logger.warn({ err: lookup.error, noticeNumber, source }, "일별 스캔: 공고 상세·첨부 목록 조회 실패");
+          await keepForLater(lookup.error);
           continue;
         }
-
-        // 2026-11-03 조달청 공지: 첨부파일 URL이 공고 상세 응답에서 별도 오퍼레이션으로
-        // 분리됨. 상세에 첨부가 없으면 첨부파일 오퍼레이션으로 받아 붙이고 캐시를 갱신한다.
-        // (구 API로 캐시된 상세는 첨부 필드가 있으므로 추가 호출 없음)
-        try {
-          const changed = (await withRetry(() => ensureAttachmentList(detail!, WORK_SOURCE_BSNS_DIV[source]), 2)).value;
-          if (changed) await cacheNoticeDetail(noticeNumber, source, detail);
-        } catch (error) {
-          logger.warn({ err: error, noticeNumber, source }, "일별 스캔: 첨부파일정보 조회 실패");
-          funnel.attachmentListFailed += 1;
-          options.recheck?.onLookupFailed?.(noticeNumber);
-        }
+        const detail = lookup.detail;
+        let downloadFailed: unknown = null;
 
         // 요구사항(2026-09-15 사용자 요청: "키워드 2번째를 설정할 수 있도록
         // 해줘. 낙찰금액과 공사제목만 넣으면 첫번째 키워드가 없어도 검색되게
@@ -894,7 +937,6 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         // surroundingText에만 남겨 추적용으로 보존), 첨부파일 내용은 검색하지
         // 않지만(제목만으로 이미 매칭 확정) 해당 공고의 첨부파일은 전부 내려받아
         // 1차 매칭과 동일하게 보관/열람/메일 첨부가 되게 한다.
-        if (options.recheck && !options.recheck.shouldCheck(noticeNumber, detail)) continue;
         const reportIssue = (kind: ScanIssue["kind"], fileName: string, reason: string) =>
           addScanIssue(run.id, {
             kind,
@@ -1021,7 +1063,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: 첨부파일 다운로드 실패");
               if (shouldReportUnread(attachment.name)) {
                 funnel.unreadBoqFiles += 1;
-                reportIssue("unread", attachment.name, "내려받지 못함");
+                downloadFailed = error;
+                reportIssue("unread", attachment.name, "내려받지 못함(자동으로 다시 시도함)");
               }
               continue;
             }
@@ -1395,7 +1438,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
 
             // 다시 검색할 때는 판정 문구가 바뀌어 유니크 인덱스에 안 걸릴 수 있으므로, 이미 있는 결과
             // (같은 공고·키워드·수량)는 넣지 않는다.
-            const known = options.recheck ? await knownResultKeys(run.adminUserId, noticeNumber) : null;
+            const known = options.pending ? await knownResultKeys(run.adminUserId, noticeNumber) : null;
             for (const row of finalInserts) {
               if (known?.has(`${row.values.matchedKeyword}|${row.values.quantityText ?? ""}`)) continue;
               try {
@@ -1418,7 +1461,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         // "사용자지정"(2차 키워드) 조건: 위 primaryPipeline에서 1차 키워드가
         // 이 공고에 대해 실제로 매칭되지 않았을 때만 적용한다(중복 리드 방지 —
         // 2026-09-18 사용자 재지적 참고).
-        if (!options.recheck && !primaryMatchedAny && settings.secondaryKeywords.length > 0) {
+        if (options.pending?.origin !== "backlog" && !primaryMatchedAny && settings.secondaryKeywords.length > 0) {
           const secondaryAwardAmount = Number(award.sucsfbidAmt ?? 0) || null;
           const inSecondaryRange = isWithinSecondaryAwardRange(secondaryAwardAmount, settings);
           if (inSecondaryRange) {
@@ -1519,6 +1562,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           }
         }
 
+        if (downloadFailed) await keepForLater(downloadFailed);
+        else await resolvePending(run.adminUserId, noticeNumber);
       }
     }
 
@@ -1530,7 +1575,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
     // 리드로 남긴다 — 사용자 확인(2026-09-14): "LH는 수량 없이도 리드로 표시".
     // 낙찰업체명/연락처는 1차 버전에서 제공하지 않는다(사용자 확인: "1차는
     // 업체정보 없이 출시") — lh-source.ts 상단 주석 참고.
-    if (!options.recheck && settings.enabledSources.includes("LH")) {
+    if (!options.pending && settings.enabledSources.includes("LH")) {
       for (const dateKey of targetDateKeys) {
         throwIfCancelled(run.id);
         const date = kstDateFromKey(dateKey);
@@ -1688,13 +1733,15 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
     // 2026-12-30: 내역서로 보이는 파일을 못 읽었거나 수량을 확정하지 못한 것도 같은 칸에 드러낸다.
     for (const [count, label] of [
       [funnel.quotaExceeded, "공고 상세(호출 한도 초과)"],
+      [funnel.noDetail, "공고 상세(조회 실패)"],
       [funnel.attachmentListFailed, "공고의 첨부 목록"],
     ] as const) {
       if (count > 0) addScanIssue(run.id, { kind: "awards", noticeNumber: label, noticeName: label, fileName: "", reason: `${label} ${count}건` });
     }
+    const notSeen = funnel.quotaExceeded + funnel.noDetail + funnel.attachmentListFailed;
     const quotaMessage =
-      funnel.quotaExceeded > 0
-        ? `공공데이터포털(data.go.kr) 일일 호출 한도 초과로 ${funnel.quotaExceeded}건의 공고 상세를 확인하지 못했습니다. 보통 자정(KST) 이후 한도가 초기화되니 내일 다시 확인해 주세요.`
+      notSeen > 0
+        ? `나라장터에서 상세나 첨부 목록을 받지 못해 ${notSeen}건을 아직 확인하지 못했습니다${funnel.quotaExceeded > 0 ? "(하루 호출 한도 초과)" : ""}. 남겨 두었다가 한도가 풀리면 자동으로 다시 봅니다.`
         : null;
     const errorMessage = [quotaMessage, describeIssuesForRun(run.id)].filter(Boolean).join(" ") || null;
     await saveScanIssues(run.id);
@@ -1854,8 +1901,14 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
     if (run.status !== "completed" && run.status !== "failed") return;
     const settings = await getAppSettings(run.adminUserId);
     if (settings.notificationEmails.length === 0) return;
-    const matches = await listAwardedMatchesForRun(run.id);
+    // 지난 자동 검색이 못 봤다가 그 뒤 다시 본 공고에서 찾은 것도 이번 메일에 함께 넣는다(따로 메일을 더 보내지 않는다).
+    const lateRuns = await listLateRuns(run.adminUserId, run.id);
+    const lateMatches = (await Promise.all(lateRuns.map((id) => listAwardedMatchesForRun(id)))).flat();
+    const matches = [...(await listAwardedMatchesForRun(run.id)), ...lateMatches];
     const alerts: string[] = [];
+    const waiting = await pendingCounts(run.adminUserId);
+    if (waiting.daily > 0) alerts.push(`아직 확인하지 못한 공고 ${waiting.daily.toLocaleString("ko-KR")}건은 남겨 두었고 자동으로 다시 봅니다. 찾은 것은 다음 메일에 함께 보냅니다.`);
+    if (waiting.gaveUp > 0) alerts.push(`여러 번 시도해도 나라장터에서 받지 못한 공고가 ${waiting.gaveUp.toLocaleString("ko-KR")}건 있습니다.`);
     if (run.status === "failed") {
       alerts.push(`자동 검색이 끝까지 돌지 못했습니다: ${run.errorMessage ?? "원인을 알 수 없음"}. 못 본 날짜는 다음 자동 검색 때 함께 확인합니다.`);
     } else {
@@ -1951,7 +2004,9 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
         issues: await loadScanIssues(run.id),
         awardsFound: run.awardsFound,
         alerts,
+        lateNotices: new Set(lateMatches.map((match) => match.noticeNumber)).size,
       });
+      await markLateRunsMailed(lateRuns, run.id);
     } finally {
       if (excelPath) await rm(excelPath, { force: true }).catch(() => undefined);
     }

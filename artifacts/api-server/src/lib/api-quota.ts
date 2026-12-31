@@ -62,9 +62,131 @@ export function recordDataGoKrCall(url: string): void {
     .catch((error) => logger.warn({ err: error }, "API 호출 카운터 DB 반영 실패(무시)"));
 }
 
-/** 오늘(KST) 이 서비스가 부른 횟수. */
-export async function callsToday(): Promise<number> {
-  return (await getApiQuotaStatus()).calls;
+// ── 기능(오퍼레이션)별 하루 한도 ─────────────────────────────────────────────
+// 2026-12-31: 하루 한도는 서비스키 전체가 아니라 기능마다 따로다. 입찰공고 "공사 상세"는 하루 1,000번뿐인데(그날
+// 0시부터 정확히 1,000번째 뒤에 막힌 것을 실행 기록으로 확인), 전체 호출 수만 세는 바람에 밤사이 다시 검색이 07시
+// 자동 검색 몫까지 다 썼다. 이제 기능별로 세고, 한 번 막힌 기능은 그날 다시 부르지 않는다.
+export class QuotaExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QuotaExceededError";
+  }
+}
+
+const DAILY_LIMIT_CODE = "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR";
+/** 응답이 "하루 한도 초과"인가(초당 한도 초과는 아니다). HTTP 200에 담겨 오기도 한다. */
+export function isDailyLimitResponse(status: number, body: string): boolean {
+  return (status === 429 || status === 200) && body.slice(0, 1000).includes(DAILY_LIMIT_CODE);
+}
+
+export function operationOf(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === "apis.data.go.kr" ? (parsed.pathname.split("/").filter(Boolean).pop() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface OperationDay {
+  ok: number;
+  /** 한도 초과로 막힌 시각(ms). */
+  limitedAt: number | null;
+}
+/** 막힌 기능도 한 시간에 한 번은 불러 본다. 자정 직후에 받은 전날 치 거절로 하루를 통째로 버리지 않기 위함. */
+const REPROBE_MS = 60 * 60 * 1000;
+let opsDay = "";
+let ops = new Map<string, OperationDay>();
+let opsLoaded: Promise<void> | null = null;
+
+function operationToday(op: string): OperationDay {
+  const day = kstToday().key;
+  if (day !== opsDay) {
+    opsDay = day;
+    ops = new Map();
+    opsLoaded = null;
+  }
+  let state = ops.get(op);
+  if (!state) ops.set(op, (state = { ok: 0, limitedAt: null }));
+  return state;
+}
+
+/** 서버가 다시 떠도 오늘 센 것을 잇는다. 검색을 시작하기 전에 부른다. */
+export async function loadOperationUsage(): Promise<void> {
+  operationToday("-");
+  opsLoaded ??= (async () => {
+    await pool.query(`CREATE TABLE IF NOT EXISTS api_quota_ops (
+      day TEXT NOT NULL, op TEXT NOT NULL, ok INTEGER NOT NULL DEFAULT 0, limited_at TIMESTAMPTZ, PRIMARY KEY (day, op))`);
+    const { rows } = await pool.query<{ op: string; ok: number; limited_at: Date | null }>(
+      "SELECT op, ok, limited_at FROM api_quota_ops WHERE day = $1",
+      [opsDay],
+    );
+    for (const row of rows) {
+      const state = operationToday(row.op);
+      state.ok = Math.max(state.ok, Number(row.ok));
+      state.limitedAt ??= row.limited_at ? new Date(row.limited_at).getTime() : null;
+    }
+  })().catch((error) => {
+    opsLoaded = null;
+    logger.warn({ err: error }, "기능별 호출량 불러오기 실패(0부터 셈)");
+  });
+  await opsLoaded;
+}
+
+/** 오늘 한도가 찬 기능이면 부르지 않고 바로 알린다. */
+export function assertOperationAvailable(url: string): void {
+  const op = operationOf(url);
+  if (!op) return;
+  const state = operationToday(op);
+  if (state.limitedAt !== null && Date.now() - state.limitedAt < REPROBE_MS) {
+    throw new QuotaExceededError("공공데이터포털 일일 호출 한도를 초과했습니다.");
+  }
+}
+
+export function noteOperationResult(url: string, status: number, body: Buffer): void {
+  const op = operationOf(url);
+  if (!op) return;
+  const state = operationToday(op);
+  if (isDailyLimitResponse(status, body.subarray(0, 1000).toString("utf8"))) {
+    if (state.limitedAt === null) logger.warn({ op, ok: state.ok }, "공공데이터 기능별 하루 한도 도달: 오늘은 더 부르지 않음");
+    state.limitedAt = Date.now();
+  } else if (status >= 200 && status < 300) {
+    state.ok += 1;
+    state.limitedAt = null;
+  } else return;
+  void pool
+    .query(
+      `INSERT INTO api_quota_ops (day, op, ok, limited_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (day, op) DO UPDATE SET ok = GREATEST(api_quota_ops.ok, excluded.ok), limited_at = excluded.limited_at`,
+      [opsDay, op, state.ok, state.limitedAt === null ? null : new Date(state.limitedAt)],
+    )
+    .catch(() => undefined);
+}
+
+/** 기능별 하루 한도와, 07시 자동 검색을 위해 남겨 둘 몫. 첨부 목록은 하루 1,700번 넘게 되는 것까지만 확인했다. */
+const ATTACHMENT_LIST_OP = "getBidPblancListInfoAtchFileInfo02";
+export function operationPlan(op: string): { limit: number; reserve: number } {
+  return op === ATTACHMENT_LIST_OP ? { limit: 1700, reserve: 1100 } : { limit: 1000, reserve: 600 };
+}
+/** 늘 남겨 두는 여유(사용자가 직접 돌리는 검색, 같은 키를 쓰는 narafile). */
+const MARGIN = 100;
+
+/** 못 본 공고를 다시 보는 데 이 기능을 더 불러도 되는가. 자동 검색이 끝나기 전에는 그 몫을 남긴다. */
+export function mayUseForBacklog(usage: { ok: number; limited: boolean }, op: string, dailyScanDone: boolean): boolean {
+  if (usage.limited) return false;
+  const { limit, reserve } = operationPlan(op);
+  return usage.ok < limit - (dailyScanDone ? MARGIN : reserve);
+}
+
+export async function backlogAllowance(): Promise<(url: string) => boolean> {
+  await loadOperationUsage();
+  const { dailyScanDone } = await getApiQuotaStatus();
+  return (url) => {
+    const op = operationOf(url);
+    if (!op) return true;
+    const state = operationToday(op);
+    return mayUseForBacklog({ ok: state.ok, limited: state.limitedAt !== null }, op, dailyScanDone);
+  };
 }
 
 export async function markDailyScanStarted(): Promise<void> {
