@@ -7,7 +7,7 @@ import { pool } from "@workspace/db";
 import { UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { logger } from "./logger";
 import { sendMailToOwner } from "./mailer";
-import { seedFinished } from "./pending-lookups";
+import { SEED_JOB, seedFinished } from "./pending-lookups";
 import { ensureOneOffTable, pendingCounts } from "./pending-store";
 import { writeXlsx, type XlsxCell, type XlsxSheet } from "./xlsx-writer";
 
@@ -167,14 +167,15 @@ export async function loadMissedRows(): Promise<MissedRow[]> {
                        AND o.matched_keyword <> '사용자지정') AS "knownBefore",
             EXISTS (SELECT 1 FROM awarded_matches o WHERE o.admin_user_id = m.admin_user_id AND o.notice_number = m.notice_number AND o.created_at < $1
                        AND o.matched_keyword = '사용자지정') AS "titleOnlyBefore",
-            m.created_at > COALESCE((SELECT finished_at FROM one_off_job_steps WHERE job = $2 AND step = 'mail'), 'infinity') AS "addedLater"
+            m.created_at > COALESCE((SELECT finished_at FROM one_off_job_steps WHERE job = $2 AND step = 'mail'), 'infinity')
+              AND NOT EXISTS (SELECT 1 FROM one_off_job_steps s WHERE s.job = $3 AND s.step = 'restore' AND s.result->'keys' ? m.notice_number) AS "addedLater"
        FROM awarded_matches m
        JOIN daily_scan_runs r ON r.id = m.scan_run_id
        JOIN admin_users u ON u.id = m.admin_user_id
       WHERE m.created_at >= $1 AND r.trigger_type = 'range' AND m.matched_keyword <> '사용자지정'
         AND left(m.award_date, 10) <= '2026-12-29'
       ORDER BY m.id`,
-    [JOB_STARTED_AT, FIRST_REPORT_JOB],
+    [JOB_STARTED_AT, FIRST_REPORT_JOB, SEED_JOB],
   );
   return rows.map((row) => ({ ...row, awardAmount: row.awardAmount === null ? null : Number(row.awardAmount) }));
 }

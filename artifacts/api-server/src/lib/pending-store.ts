@@ -36,7 +36,10 @@ export async function ensurePendingTables(): Promise<void> {
          created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (admin_user_id, key));
        CREATE TABLE IF NOT EXISTS pending_recheck_runs (
          run_id INTEGER PRIMARY KEY, admin_user_id INTEGER NOT NULL, origin TEXT NOT NULL,
-         mailed_run_id INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`,
+         mailed_run_id INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+       CREATE TABLE IF NOT EXISTS checked_notices (
+         admin_user_id INTEGER NOT NULL, key TEXT NOT NULL, checked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+         PRIMARY KEY (admin_user_id, key));`,
     )
     .catch((error) => {
       ready = null;
@@ -74,7 +77,26 @@ export async function savePending(entry: PendingEntry): Promise<void> {
   );
 }
 
-/** 끝까지 확인한 공고를 지운다. */
+/** 끝까지 확인한 공고를 보관함에서 지우고, 확인했다고 적는다(늦게 올라온 낙찰 건을 가려내는 데 쓴다). */
+export async function markChecked(adminUserId: number, key: string): Promise<void> {
+  await resolvePending(adminUserId, key);
+  await pool.query("INSERT INTO checked_notices (admin_user_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING", [adminUserId, key]);
+}
+
+/** 이 가운데 아직 한 번도 확인하지 않았고 보관함에도 없는 공고. */
+export async function unseenKeys(adminUserId: number, keys: string[]): Promise<Set<string>> {
+  if (keys.length === 0) return new Set();
+  await ensurePendingTables();
+  const { rows } = await pool.query<{ key: string }>(
+    `SELECT key FROM checked_notices WHERE admin_user_id = $1 AND key = ANY($2)
+     UNION SELECT key FROM pending_lookups WHERE admin_user_id = $1 AND key = ANY($2)`,
+    [adminUserId, keys],
+  );
+  const seen = new Set(rows.map((row) => row.key));
+  return new Set(keys.filter((key) => !seen.has(key)));
+}
+
+/** 보관함에서 지운다. */
 export async function resolvePending(adminUserId: number, key: string): Promise<void> {
   await ensurePendingTables();
   await pool.query("DELETE FROM pending_lookups WHERE admin_user_id = $1 AND key = $2", [adminUserId, key]);

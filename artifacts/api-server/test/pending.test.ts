@@ -5,7 +5,10 @@ import https from "node:https";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { Readable } from "node:stream";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { test } from "node:test";
+import { UNDECIDED_QUANTITY_TEXT } from "../src/lib/boq-check";
 import { isDailyLimitResponse, mayUseForBacklog, operationOf, QuotaExceededError } from "../src/lib/api-quota";
 import { ATCH_FILES_KEY, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
 import { lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
@@ -174,5 +177,12 @@ test("묶어 받기: 공고 수만큼이 아니라 며칠 치만 부르고, 하�
 test("결과 메일: 나중에 다시 확인해 찾은 공고가 들어 있으면 알린다", () => {
   const match = { siteName: "가", noticeName: "가", demandAgency: null, bidderName: null, matchedKeyword: "부직포", quantityText: "2,000 ㎡", attachmentFileName: null };
   const html = buildHtml({ to: [], dateLabel: "12/31", matches: [match], attachments: [], lateNotices: 1 });
-  assert.match(html, /이 가운데 1건은 지난 자동 검색이 확인하지 못했다가/);
+  assert.match(html, /이 가운데 1건은 그 전에 낙찰됐지만/);
+});
+
+test("서버가 뜰 때 도는 정리가 '수량 확인 필요' 공고를 지우지 않는다", async () => {
+  const sql = await readFile(path.resolve(process.env.TEST_FIXTURES ?? "test/fixtures", "../../../../lib/db/src/migrate.ts"), "utf8");
+  const cleanups = sql.split("DELETE FROM awarded_matches").slice(1).filter((part) => part.slice(0, 400).includes("!~ '^[0-9]'"));
+  assert.equal(cleanups.length, 1);
+  assert.ok(cleanups[0]!.slice(0, 400).includes(`quantity_text <> '${UNDECIDED_QUANTITY_TEXT}'`));
 });

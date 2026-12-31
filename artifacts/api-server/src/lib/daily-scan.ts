@@ -47,11 +47,12 @@ import { knownNoticeDays, loadCachedDetails, prefetchNotices } from "./notice-bu
 import {
   isPendingRun,
   listLateRuns,
+  markChecked,
   markLateRunsMailed,
   pendingCounts,
-  resolvePending,
   savePending,
   stopPendingRun,
+  unseenKeys,
   type PendingOrigin,
 } from "./pending-store";
 
@@ -193,6 +194,10 @@ function isUniqueViolation(error: unknown): boolean {
 // RECHECK_WINDOW_DAYS 역할(뒤늦게 확정되는 낙찰 건을 놓치지 않는 것)까지
 // 함께 해결하므로 그 로직은 제거한다.
 const AWARD_DATE_LOOKBACK_DAYS = 14;
+/** 낙찰일이 이만큼 지난 건까지, 늦게 올라온 것이 있는지 매일 다시 본다. */
+const LATE_AWARD_DAYS = 7;
+/** 이 기능을 넣은 날. 그 전 낙찰분은 누락분 다시 보기(pending-lookups.ts)가 맡는다. */
+const LATE_AWARDS_SINCE = "2026-12-30";
 
 // 나라장터 날짜 필드는 "YYYY-MM-DD" 또는 "YYYY-MM-DD HH:MI:SS" 형태로 온다.
 // 앞 10자리만 취해 날짜 키로 비교한다(문자열 사전식 비교 = 날짜순 비교가 그대로
@@ -855,13 +860,24 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
       awardItems.push(...(options.pending?.awards[source] ?? []));
       // 요구사항: 낙찰자가 확정되어 있고(bidwinnrNm), 그 낙찰일(fnlSucsfDate)이 실제로 찾고자 하는 날짜에 해당하는
       // 건만 남긴다("낙찰 된 건 >> 키워드가 있는 건" 순서). 규모 미달은 상세를 받기 전에 뺀다.
-      const { confirmed: confirmedAwards, candidates } = selectCandidates(
+      const { confirmed: confirmedAwards, candidates: onTime } = selectCandidates(
         awardItems,
         (dateKey) => options.pending !== undefined || targetDateSet.has(dateKey),
         settings,
       );
-      awardsFound += confirmedAwards.length;
-      funnel.skippedBudget += confirmedAwards.length - candidates.length;
+      // 낙찰 정보는 낙찰일 다음 날 아침 7시 뒤에도 계속 올라온다(12/23~29 공사 2,429건 가운데 345건이 늦게 올라와 매일
+      // 검색이 한 번도 보지 못했다). 최근 며칠 사이에 낙찰됐지만 아직 확인하지 않은 건도 함께 본다.
+      const lateFrom = [shiftKstDate(kstDateFromKey(minTargetKey), -LATE_AWARD_DAYS).key, LATE_AWARDS_SINCE].sort()[1]!;
+      const lateAwards =
+        run.triggerType === "schedule" && !options.pending
+          ? selectCandidates(awardItems, (dateKey) => dateKey >= lateFrom && dateKey < minTargetKey, settings).candidates
+          : [];
+      const unseen = await unseenKeys(run.adminUserId, lateAwards.map(awardNoticeNumber).filter((key): key is string => key !== null));
+      const late = lateAwards.filter((award) => unseen.has(awardNoticeNumber(award) ?? ""));
+      const candidates = [...onTime, ...late];
+      if (late.length > 0) logger.info({ runId: run.id, source, late: late.length, lateFrom }, "일별 스캔: 늦게 올라온 낙찰 건을 함께 확인");
+      awardsFound += confirmedAwards.length + late.length;
+      funnel.skippedBudget += confirmedAwards.length - onTime.length;
       // 상세와 첨부 목록을 하루치씩 묶어 미리 받아 둔다. 여기서 못 받은 것은 아래에서 한 건씩 받는다.
       if (candidates.length > 0) {
         const stats = await prefetchNotices(source, candidates.map(awardNoticeNumber).filter((key): key is string => key !== null), {
@@ -1563,7 +1579,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         }
 
         if (downloadFailed) await keepForLater(downloadFailed);
-        else await resolvePending(run.adminUserId, noticeNumber);
+        else await markChecked(run.adminUserId, noticeNumber);
       }
     }
 
@@ -2004,7 +2020,9 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
         issues: await loadScanIssues(run.id),
         awardsFound: run.awardsFound,
         alerts,
-        lateNotices: new Set(lateMatches.map((match) => match.noticeNumber)).size,
+        lateNotices: new Set(
+          matches.filter((match) => !run.targetDates.includes(String(match.awardDate ?? "").slice(0, 10))).map((match) => match.noticeNumber),
+        ).size,
       });
       await markLateRunsMailed(lateRuns, run.id);
     } finally {

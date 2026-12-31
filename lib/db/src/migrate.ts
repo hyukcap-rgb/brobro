@@ -228,8 +228,11 @@ export async function ensureSchema(): Promise<void> {
     -- 맨 앞 숫자가 0인 행. daily-scan.ts 수정 이후로는 이 조건에 해당하는 새
     -- 행이 생기지 않으므로 매 부팅 재실행해도 안전하다(멱등, 재실행 시
     -- 0건 삭제).
+    -- 2026-12-31: "수량 확인 필요"(2026-12-30부터 내역서에 품목은 있는데 수량 칸을 못 읽은 공고에 붙이는 글)는
+    -- 지우지 않는다. 배포할 때마다 이 정리가 돌아 그 공고들이 목록에서 조용히 사라지고 있었다.
     DELETE FROM awarded_matches
       WHERE quantity_text IS NOT NULL
+        AND quantity_text <> '수량 확인 필요'
         AND (
           quantity_text !~ '^[0-9]'
           OR COALESCE(
