@@ -175,6 +175,26 @@ test("묶어 받기: 공고 수만큼이 아니라 며칠 치만 부르고, 하�
   }
 });
 
+test("그날 목록에 찾는 공고가 하나도 없었다고 첨부 목록 묶어 받기를 그만두지 않는다", async () => {
+  // 2026-12-31: 원래 첨부가 없는 물품 18건 때문에 묶어 받기가 꺼져, 공사까지 한 건씩 받게 될 뻔했다.
+  const id = (n: number) => `R26BK${String(2_100_000 + n).padStart(8, "0")}`;
+  const file = (n: number) => ({ bidNtceNo: id(n), bidNtceOrd: "000", atchSno: "1", atchFileUrl: `https://www.g2b.go.kr/f/${n}`, atchFileNm: "내역서.xlsx" });
+  const details = (from: number, day: string) => new Map(Array.from({ length: 12 }, (_, i) => [`${id(from + i)}-000`, { bidNtceNo: id(from + i), bidNtceOrd: "000", bidNtceDt: `${day} 10:00:00` } as Record<string, unknown>]));
+  const server = fakeServer((url) => {
+    const single = /bidNtceNo=R26BK(\d+)/.exec(url.search)?.[1];
+    if (single) return { body: ok([file(Number(single) - 2_100_000)]) };
+    return { body: ok(url.search.includes("inqryBgnDt=20261202") ? Array.from({ length: 12 }, (_, i) => file(100 + i)) : [file(999)]) };
+  });
+  const run = (loaded: Map<string, Record<string, unknown>>) =>
+    prefetchNotices("물품", [...loaded.keys()], { load: async () => loaded, save: async () => undefined, known: async () => [] });
+  try {
+    assert.equal((await run(details(0, "2026-12-01"))).attachments, 0);
+    assert.equal((await run(details(100, "2026-12-02"))).attachments, 12);
+  } finally {
+    server.restore();
+  }
+});
+
 test("결과 메일: 나중에 다시 확인해 찾은 공고가 들어 있으면 알린다", () => {
   const match = { siteName: "가", noticeName: "가", demandAgency: null, bidderName: null, matchedKeyword: "부직포", quantityText: "2,000 ㎡", attachmentFileName: null };
   const html = buildHtml({ to: [], dateLabel: "12/31", matches: [match], attachments: [], lateNotices: 1 });

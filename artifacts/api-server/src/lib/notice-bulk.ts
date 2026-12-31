@@ -102,8 +102,11 @@ async function fetchDay(baseUrl: string, day: string, extra: string, mayCall: (u
   return items;
 }
 
-/** 묶어 받은 첨부 목록이 한 건씩 받은 것과 같은지 처음 한 번 맞춰 본다. 다르면 이 서버에서는 쓰지 않는다. */
-let attachmentBulk: "unchecked" | "ok" | "off" = "unchecked";
+/**
+ * 묶어 받은 첨부 목록이 한 건씩 받은 것과 같은지 업무구분마다 처음 한 번 맞춰 본다. 다르면 이 서버에서는 쓰지 않는다.
+ * 찾는 공고가 그날 목록에 하나도 없으면(원래 첨부가 없는 공고들) 맞춰 볼 것이 없으므로 정하지 않고 다음에 다시 본다.
+ */
+const attachmentBulk = new Map<BulkSource, "ok" | "off">();
 
 export interface PrefetchStats {
   wanted: number;
@@ -172,8 +175,9 @@ export async function prefetchNotices(
       const day = detail && lacksAttachmentList(detail) ? dayOf(detail.bidNtceDt) : null;
       if (day) byDay.set(day, [...(byDay.get(day) ?? []), notice]);
     }
+    let empty = 0;
     for (const [day, notices] of [...byDay].sort((a, b) => b[1].length - a[1].length)) {
-      if (attachmentBulk === "off" || notices.length < MIN_ATTACHMENTS_PER_DAY) break;
+      if (attachmentBulk.get(source) === "off" || notices.length < MIN_ATTACHMENTS_PER_DAY) break;
       const items = await fetchDay(ATTACHMENT_URL, day, `bsnsDivCd=${BSNS_DIV[source]}`, mayCall);
       if (!items) break;
       stats.attachmentDays += 1;
@@ -185,12 +189,18 @@ export async function prefetchNotices(
         else rows.set(notice, [item]);
       }
       const found = notices.filter((notice) => attachmentFilesOf(rows.get(notice) ?? []).length > 0);
-      if (attachmentBulk === "unchecked") {
-        const sample = found[0];
-        const single = sample ? await fetchAttachmentFileList(sample.slice(0, -4), sample.slice(-3), BSNS_DIV[source]) : [];
+      const sample = found[0];
+      empty = sample ? 0 : empty + 1;
+      if (!sample) {
+        logger.info({ source, day, rows: items.length, asked: notices.length }, "첨부 목록 묶어 받기: 찾는 공고가 없음");
+        if (empty >= MAX_POOR_DAYS) break;
+        continue;
+      }
+      if (!attachmentBulk.has(source)) {
+        const single = await fetchAttachmentFileList(sample.slice(0, -4), sample.slice(-3), BSNS_DIV[source]);
         const urls = (files: { url: string }[]) => files.map((file) => file.url).sort().join("\n");
-        const same = Boolean(sample) && urls(single) === urls(attachmentFilesOf(rows.get(sample!) ?? []));
-        attachmentBulk = same ? "ok" : "off";
+        const same = urls(single) === urls(attachmentFilesOf(rows.get(sample) ?? []));
+        attachmentBulk.set(source, same ? "ok" : "off");
         logger.info({ source, day, rows: items.length, asked: notices.length, found: found.length, same }, "첨부 목록 묶어 받기 확인");
         if (!same) break;
       }

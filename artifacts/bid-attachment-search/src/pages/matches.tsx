@@ -1287,7 +1287,16 @@ export default function Matches() {
                               </span>
                             ) : null}
                             {scan.errorMessage ? (
-                              <span className={scan.status === "cancelled" ? "text-muted-foreground" : "text-destructive"}>
+                              // 빨간 글씨는 검색이 실패했을 때만 쓴다. 끝까지 돌았지만 직접 볼 파일이 있으면 "부분완료"와 같은 노란색.
+                              <span
+                                className={
+                                  scan.status === "failed"
+                                    ? "text-destructive"
+                                    : scan.status === "completed"
+                                      ? "text-amber-700"
+                                      : "text-muted-foreground"
+                                }
+                              >
                                 {scan.errorMessage}
                               </span>
                             ) : null}
