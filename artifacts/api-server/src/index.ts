@@ -9,7 +9,6 @@ import { sendTestEmail } from "./lib/mailer";
 import { requestBuffer, formatServiceKey, compactDate } from "./lib/bid-processing";
 import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
-import { checkAwardBasis } from "./lib/award-basis-check";
 import { startPendingLookups } from "./lib/pending-lookups";
 import { startMissedReport } from "./lib/missed-report";
 
@@ -129,7 +128,6 @@ ensureSchema()
   .then(() => startAttachmentCleanupScheduler())
   .then(() => startConstructionPeriodBackfill())
   .then(() => startPendingLookups())
-  .then(() => void checkAwardBasis().catch((error) => logger.error({ err: error }, "낙찰 목록 기준 확인 실패")))
   .then(() => startMissedReport())
   .then(() => maybeSendTestEmail())
   .then(async () => {

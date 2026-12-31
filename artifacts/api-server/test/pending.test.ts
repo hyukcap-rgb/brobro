@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { UNDECIDED_QUANTITY_TEXT } from "../src/lib/boq-check";
 import { isDailyLimitResponse, mayUseForBacklog, operationOf, QuotaExceededError } from "../src/lib/api-quota";
 import { ATCH_FILES_KEY, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
-import { lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
+import { awardListDays, awardNoticeNumber, buildDateRange, fetchAwardsForDate, lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
 import { buildHtml } from "../src/lib/mailer";
 import { planDays, prefetchNotices } from "../src/lib/notice-bulk";
 import { isBacklogTime } from "../src/lib/pending-lookups";
@@ -178,6 +178,27 @@ test("결과 메일: 나중에 다시 확인해 찾은 공고가 들어 있으�
   const match = { siteName: "가", noticeName: "가", demandAgency: null, bidderName: null, matchedKeyword: "부직포", quantityText: "2,000 ㎡", attachmentFileName: null };
   const html = buildHtml({ to: [], dateLabel: "12/31", matches: [match], attachments: [], lateNotices: 1 });
   assert.match(html, /이 가운데 1건은 그 전에 낙찰됐지만/);
+});
+
+test("공고가 난 지 오래된 낙찰 건도 낙찰 목록에 들어온다(낙찰 정보 등록일로 받는다)", async () => {
+  // 실제 사례: 12/28에 낙찰됐지만 공고는 12/9 이전. "공고 올린 날" 최근 14일치로 받으면 나오지 않는다.
+  const award = (n: string, posted: string) => ({ bidNtceNo: n, bidNtceOrd: "000", bidwinnrNm: "가", fnlSucsfDate: "2026-12-28", rgstDt: "2026-12-28 07:23:04", posted });
+  const all = [award("R26BK01859874", "2026-12-09"), award("R26BK01889288", "2026-12-22")];
+  const server = fakeServer((url) => {
+    const day = url.searchParams.get("inqryBgnDt")!.slice(0, 8);
+    const field = url.searchParams.get("inqryDiv") === "1" ? "rgstDt" : "posted";
+    return { body: ok(all.filter((item) => item[field].slice(0, 10).replaceAll("-", "") === day)) };
+  });
+  try {
+    const found = new Set<string | null>();
+    for (const day of awardListDays(["2026-12-28"], false, "2026-12-29")) for (const item of await fetchAwardsForDate(day, "공사")) found.add(awardNoticeNumber(item));
+    assert.deepEqual([...found].sort(), ["R26BK01859874-000", "R26BK01889288-000"]);
+  } finally {
+    server.restore();
+  }
+  const keys = (list: { key: string }[]) => list.map((day) => day.key);
+  assert.deepEqual(keys(awardListDays(["2026-12-28"], false, "2026-12-31")), ["2026-12-28", "2026-12-29"]);
+  assert.deepEqual(keys(awardListDays(["2026-12-28"], true, "2026-12-28")), keys(buildDateRange("2026-12-21", "2026-12-28")));
 });
 
 test("서버가 뜰 때 도는 정리가 '수량 확인 필요' 공고를 지우지 않는다", async () => {

@@ -30,7 +30,7 @@ import { logger } from "./logger";
 const LH_BID_INFO_URL = "https://apis.data.go.kr/B552555/OpenBidInfoList/getOpenBidInfo";
 
 // LH의 심사(심사중) 단계가 나라장터보다 길게 걸리는 경우를 놓치지 않도록
-// 나라장터(AWARD_DATE_LOOKBACK_DAYS=14)보다 넉넉하게 등록일을 되짚어본다.
+// 넉넉하게 등록일을 되짚어본다.
 const LH_REG_LOOKBACK_DAYS = 45;
 
 export interface LhBidItem {

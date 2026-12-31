@@ -168,7 +168,7 @@ export async function loadMissedRows(): Promise<MissedRow[]> {
             EXISTS (SELECT 1 FROM awarded_matches o WHERE o.admin_user_id = m.admin_user_id AND o.notice_number = m.notice_number AND o.created_at < $1
                        AND o.matched_keyword = '사용자지정') AS "titleOnlyBefore",
             m.created_at > COALESCE((SELECT finished_at FROM one_off_job_steps WHERE job = $2 AND step = 'mail'), 'infinity')
-              AND NOT EXISTS (SELECT 1 FROM one_off_job_steps s WHERE s.job = $3 AND s.step = 'restore' AND s.result->'keys' ? m.notice_number) AS "addedLater"
+              AND NOT EXISTS (SELECT 1 FROM one_off_job_steps s WHERE s.job = $3 AND s.step = 'restore:' || m.notice_number) AS "addedLater"
        FROM awarded_matches m
        JOIN daily_scan_runs r ON r.id = m.scan_run_id
        JOIN admin_users u ON u.id = m.admin_user_id
@@ -196,7 +196,7 @@ export function buildReportMail(notices: MissedNotice[], left: number): { subjec
     html: `<div style="font-family:sans-serif;font-size:14px;color:#222;">
       <p>brog2b가 놓쳤던 부직포 공고 <b>${main.length}건</b>(총 ${area}㎡)을 엑셀 하나로 모은 최종본입니다. 12/31에 보낸 모음에 없던 공고가 <b>${added.length}건</b> 들어 있습니다.</p>
       ${left > 0 ? `<p style="color:#a11;"><b>아직 확인하지 못한 공고가 ${left.toLocaleString("ko-KR")}건 있습니다.</b> 나라장터에서 상세나 첨부 목록을 받지 못했습니다.</p>` : ""}
-      <p>낙찰일 2026-10-30~31과 11-03~12-29를 고친 프로그램으로 다시 검색했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 첫 시트에 넣었습니다.</p>
+      <p>낙찰일 2026-10-30~12-29를 고친 프로그램으로 다시 검색했고, 9월 14일부터의 낙찰분 가운데 낙찰 목록에서 빠졌던 공고도 함께 확인했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 첫 시트에 넣었습니다.</p>
       ${top ? `<p style="margin-bottom:4px;">새로 추가된 공고 가운데 수량이 큰 ${Math.min(10, added.length)}건입니다.</p><ol style="margin-top:0;">${top}</ol>` : ""}
       ${aside > 0 ? `<p>1,000㎡ 이하로 계산되거나 수량이 확실하지 않은 ${aside}건은 "따로 확인" 시트에 이유와 함께 넣었습니다.</p>` : ""}
     </div>`,

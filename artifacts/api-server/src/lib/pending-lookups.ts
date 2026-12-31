@@ -23,7 +23,6 @@ import {
   addPendingNotices,
   endPendingRun,
   ensureOneOffTable,
-  ensurePendingTables,
   isStopping,
   nextPendingBatch,
   pendingCounts,
@@ -154,71 +153,49 @@ export async function runPendingOnce(): Promise<void> {
   }
 }
 
-// ── 11~12월 누락분 채워 넣기(한 번만) ─────────────────────────────────────────
-// 12/30~31에 하루 한도를 넘겨 못 본 공고를 보관함에 넣는다. 상세와 첨부 목록을 이미 받은 공고는 그때 확인했으므로 뺀다.
+// ── 누락분 채워 넣기(한 번만) ───────────────────────────────────────────────
+// 낙찰 목록을 등록일 기준으로 다시 받아, 한 번도 확인하지 못한 낙찰 건을 보관함에 넣는다. 매일 검색을 시작한 9/14
+// 낙찰분부터 본다. 공고가 오래된 낙찰 건은 처음부터 계속 빠졌기 때문이다(daily-scan.ts의 2026-12-31 설명). 상세와 첨부
+// 목록을 이미 받은 공고는 그때 확인했으므로 뺀다.
 export const SEED_JOB = "pending-seed-2026-12-31";
-const SEED_FROM = "2026-10-30";
+const SEED_FROM = "2026-09-14";
 const SEED_TO = "2026-12-30";
 /** 이날부터는 매일 검색이 못 본 것이라 다음 결과 메일에 넣는다. 그 전은 모음 엑셀로 보낸다. */
 export const DAILY_FROM = "2026-12-30";
-const SEED_LOOKBACK_DAYS = 14;
+/** 개찰일 기준으로 채웠던 것과 구분하는 단계 이름. */
+const SEED_DONE_STEP = "all-registered";
 
 export async function seedFinished(): Promise<boolean> {
   await ensureOneOffTable();
-  const { rows } = await pool.query("SELECT 1 FROM one_off_job_steps WHERE job = $1 AND step = 'all'", [SEED_JOB]);
+  const { rows } = await pool.query("SELECT 1 FROM one_off_job_steps WHERE job = $1 AND step = $2", [SEED_JOB, SEED_DONE_STEP]);
   return rows.length > 0;
 }
 
 /**
- * 배포할 때마다 돌던 옛 정리가 지운 "수량 확인 필요" 공고를 되살린다. 다시 검색의 실행 기록에 이름이 남아 있으므로,
- * 낙찰 건을 찾아 보관함에 넣어 다시 보게 한다.
+ * 배포할 때마다 돌던 옛 정리가 지운 "수량 확인 필요" 공고의 이름(계정별). 다시 검색의 실행 기록에 남아 있다. 이미 본
+ * 공고라도 아래 채워 넣기에서 이 이름이면 다시 보게 한다.
  */
-async function restoreUndecided(): Promise<void> {
-  const { rows: done } = await pool.query("SELECT 1 FROM one_off_job_steps WHERE job = $1 AND step = 'restore'", [SEED_JOB]);
-  if (done.length > 0) return;
-  const { rows: steps } = await pool.query<{ step: string; notices: string[] | null }>(
+async function lostUndecided(): Promise<Map<number, Set<string>>> {
+  const { rows } = await pool.query<{ step: string; notices: string[] | null }>(
     "SELECT step, result->'notices' AS notices FROM one_off_job_steps WHERE job = 'missed-boq-2026-12-30-b'",
   );
-  const lost = steps.flatMap(({ step, notices }) =>
-    (notices ?? [])
-      .filter((line) => line.endsWith(`: ${UNDECIDED_QUANTITY_TEXT}`))
-      .map((line) => ({ adminUserId: Number(step.split("#")[1]), name: line.slice(0, -UNDECIDED_QUANTITY_TEXT.length - 2) })),
-  );
-  const names = [...new Set(lost.map((item) => item.name))];
-  const { rows: notices } = await pool.query<{ key: string; source: WorkSource; name: string; openDate: string }>(
-    `SELECT notice_number AS key, source, btrim(detail_json->>'bidNtceNm') AS name, left(detail_json->>'opengDt', 10) AS "openDate"
-       FROM notice_detail_cache WHERE btrim(detail_json->>'bidNtceNm') = ANY($1)`,
-    [names],
-  );
-  const keys = new Set<string>();
-  for (const notice of notices) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(notice.openDate ?? "")) continue;
-    const award = (await fetchAwardsForDate(dateOf(notice.openDate), notice.source)).find((item) => awardNoticeNumber(item) === notice.key);
-    if (!award) continue;
-    for (const { adminUserId, name } of lost) {
-      if (name !== notice.name) continue;
-      await queueCandidates(adminUserId, notice.source, [award], () => "backlog", "지워진 '수량 확인 필요' 공고 되살리기");
-      keys.add(notice.key);
+  const lost = new Map<number, Set<string>>();
+  for (const { step, notices } of rows) {
+    const adminUserId = Number(step.split("#")[1]);
+    for (const line of notices ?? []) {
+      if (!line.endsWith(`: ${UNDECIDED_QUANTITY_TEXT}`)) continue;
+      lost.set(adminUserId, (lost.get(adminUserId) ?? new Set()).add(line.slice(0, -UNDECIDED_QUANTITY_TEXT.length - 2)));
     }
   }
-  // 12/31 07시 자동 검색이 이미 확인한 12/30 낙찰분. 늦게 올라온 것으로 여겨 또 보지 않게 적어 둔다.
-  await ensurePendingTables();
-  await pool.query(
-    `INSERT INTO checked_notices (admin_user_id, key)
-     SELECT u.id, c.notice_number FROM notice_detail_cache c CROSS JOIN admin_users u
-      WHERE c.fetched_at >= '2026-12-30T22:00:00Z' AND c.fetched_at < '2026-12-30T22:30:00Z' ON CONFLICT DO NOTHING`,
-  );
-  const result = { names, keys: [...keys] };
-  await pool.query("INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, 'restore', $2) ON CONFLICT DO NOTHING", [SEED_JOB, JSON.stringify(result)]);
-  logger.info(result, "못 본 공고: 지워진 '수량 확인 필요' 공고 되살리기");
+  return lost;
 }
 
 async function seedBacklog(): Promise<void> {
-  await restoreUndecided().catch((error) => logger.warn({ err: error }, "못 본 공고: 되살리기 실패(다음에 다시)"));
   if (await seedFinished()) return;
   const admins = await db.select({ id: adminUsersTable.id }).from(adminUsersTable).orderBy(adminUsersTable.id);
   const targets = new Set(buildDateRange(SEED_FROM, SEED_TO).map((date) => date.key));
-  const openDates = buildDateRange(shiftKstDate(dateOf(SEED_FROM), -SEED_LOOKBACK_DAYS).key, SEED_TO);
+  const days = buildDateRange(SEED_FROM, shiftKstDate(dateOf(SEED_TO), 1).key);
+  const lost = await lostUndecided();
   const { rows: finished } = await pool.query<{ step: string }>("SELECT step FROM one_off_job_steps WHERE job = $1", [SEED_JOB]);
   const doneSteps = new Set(finished.map((row) => row.step));
   for (const source of SOURCES) {
@@ -229,8 +206,8 @@ async function seedBacklog(): Promise<void> {
     }
     if (owners.length === 0) continue;
     const added: Record<number, number> = {};
-    for (const date of openDates) {
-      const step = `${source}:${date.key}`;
+    for (const date of days) {
+      const step = `등록:${source}:${date.key}`;
       if (doneSteps.has(step)) continue;
       let items: Record<string, unknown>[];
       try {
@@ -248,14 +225,18 @@ async function seedBacklog(): Promise<void> {
           [keys],
         );
         const known = new Set(seen.map((row) => row.notice_number));
-        const unseen = candidates.filter((award) => !known.has(awardNoticeNumber(award) ?? ""));
-        added[owner.id] = (added[owner.id] ?? 0) + (await queueCandidates(owner.id, source, unseen, (key) => (key >= DAILY_FROM ? "daily" : "backlog"), "하루 호출 한도 초과"));
+        const again = candidates.filter((award) => lost.get(owner.id)?.has(String(award.bidNtceNm ?? "").trim()));
+        const unseen = candidates.filter((award) => !known.has(awardNoticeNumber(award) ?? "") || again.includes(award));
+        for (const award of again) {
+          await pool.query("INSERT INTO one_off_job_steps (job, step) VALUES ($1, $2) ON CONFLICT DO NOTHING", [SEED_JOB, `restore:${awardNoticeNumber(award)}`]);
+        }
+        added[owner.id] = (added[owner.id] ?? 0) + (await queueCandidates(owner.id, source, unseen, (key) => (key >= DAILY_FROM ? "daily" : "backlog"), "누락분 다시 보기"));
       }
       await pool.query("INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [SEED_JOB, step, JSON.stringify({ awards: items.length })]);
     }
     logger.info({ source, added }, "못 본 공고 채워 넣기: 업무구분 하나 끝");
   }
-  await pool.query("INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, 'all', $2) ON CONFLICT DO NOTHING", [SEED_JOB, JSON.stringify(await pendingCounts())]);
+  await pool.query("INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [SEED_JOB, SEED_DONE_STEP, JSON.stringify(await pendingCounts())]);
   for (const admin of admins) logger.info({ adminUserId: admin.id, ...(await pendingCounts(admin.id)) }, "못 본 공고 채워 넣기 끝: 남은 건수");
 }
 

@@ -138,24 +138,26 @@ export interface PendingBatch {
   rows: PendingRow[];
 }
 
-/** 다음에 볼 묶음: 매일 검색이 못 본 것 먼저, 그다음 최근 낙찰일부터. 지금 부를 수 있는 업무구분만 고른다. */
+/** 다음에 볼 묶음: 매일 검색이 못 본 것 먼저, 그다음 최근 공고부터. 공고번호는 올라온 순서라, 번호순으로 묶으면 같은
+ * 날 올라온 공고가 모여 상세와 첨부 목록을 몇 번 만에 받는다(notice-bulk.ts). 지금 부를 수 있는 업무구분만 고른다. */
 export async function nextPendingBatch(kind: "notice" | "awards", sources: string[], limit: number): Promise<PendingBatch | null> {
   if (sources.length === 0) return null;
   await ensurePendingTables();
   const eligible = `kind = $1 AND source = ANY($2) AND gave_up_at IS NULL
     AND (attempts = 0 OR last_tried_at IS NULL OR last_tried_at < now() - interval '30 minutes')`;
-  const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin }>(
-    `SELECT admin_user_id AS "adminUserId", origin FROM pending_lookups WHERE ${eligible}
-      ORDER BY (origin = 'daily') DESC, award_date DESC, admin_user_id LIMIT 1`,
+  const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin; source: string }>(
+    `SELECT admin_user_id AS "adminUserId", origin, source FROM pending_lookups WHERE ${eligible}
+      ORDER BY (origin = 'daily') DESC, key DESC, admin_user_id LIMIT 1`,
     [kind, sources],
   );
   if (!first[0]) return null;
+  const { source, ...owner } = first[0];
   const { rows } = await pool.query<PendingRow>(
     `SELECT key, kind, source, award, award_date AS "awardDate" FROM pending_lookups
-      WHERE ${eligible} AND admin_user_id = $3 AND origin = $4 ORDER BY award_date DESC, key DESC LIMIT $5`,
-    [kind, sources, first[0].adminUserId, first[0].origin, limit],
+      WHERE ${eligible} AND admin_user_id = $3 AND origin = $4 ORDER BY key DESC LIMIT $5`,
+    [kind, [source], owner.adminUserId, owner.origin, limit],
   );
-  return { ...first[0], rows };
+  return { ...owner, rows };
 }
 
 export async function pendingCounts(adminUserId?: number): Promise<{ daily: number; backlog: number; gaveUp: number }> {

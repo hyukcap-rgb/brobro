@@ -184,16 +184,11 @@ function isUniqueViolation(error: unknown): boolean {
 // 요구사항(2026-09-11 사용자 재지적: "입찰,개찰,낙찰 3가지를 정확히 구분해야
 // 한다 — 자동검색이든 기간 지정 재검색이든 모든 검색의 기준은 낙찰일이다.
 // 낙찰이 안 된 건에서 키워드를 검색할 필요 없다. 낙찰 된 건 >> 키워드가
-// 있는 건, 이 순서대로 하라"): 나라장터 낙찰정보 API는 개찰일시로만 조회할
-// 수 있고 낙찰일(최종낙찰자 확정일, fnlSucsfDate) 기준 조회를 지원하지
-// 않는다. "어제 낙찰된 건"을 정확히 찾으려면, 대상 낙찰일보다 이만큼 더
-// 이전 개찰일까지 넓게 훑은 뒤(개찰과 낙찰 확정 사이에 며칠씩 지연이 흔하다),
-// 그중 실제 낙찰일이 대상 날짜에 해당하는 것만 남겨야 한다 — 자동 스캔(매일
-// 07시)·"지금 실행"·"기간 지정 재검색" 전부 이 기준 하나로 통일한다(바로
-// 아래 executeScanRun의 fetchDates/confirmedAwards 참고). 이 방식이 아래
-// RECHECK_WINDOW_DAYS 역할(뒤늦게 확정되는 낙찰 건을 놓치지 않는 것)까지
-// 함께 해결하므로 그 로직은 제거한다.
-const AWARD_DATE_LOOKBACK_DAYS = 14;
+// 있는 건, 이 순서대로 하라").
+//
+// 2026-12-31 수정: 낙찰 목록은 조회구분 1(낙찰 정보 등록일)로 받는다. 예전에는 조회구분 2를 "개찰일"로 알고 최근
+// 14일치를 훑었는데, 실제로는 "공고 올린 날"이라 공고가 난 지 14일이 넘은 낙찰 건이 목록에 아예 없었다. 12/28 공사
+// 낙찰 711건 가운데 227건(1억 원 이상 189건)이 그렇게 빠졌다. 등록일은 낙찰일(fnlSucsfDate)과 같은 날이다.
 /** 낙찰일이 이만큼 지난 건까지, 늦게 올라온 것이 있는지 매일 다시 본다. */
 const LATE_AWARD_DAYS = 7;
 /** 이 기능을 넣은 날. 그 전 낙찰분은 누락분 다시 보기(pending-lookups.ts)가 맡는다. */
@@ -318,9 +313,8 @@ async function getMostRecentCoveredDateKey(adminUserId: number): Promise<string 
 // 요구사항(2026-09-11): 예전에는 여기에 더해 "최근 3일을 완료 여부와 무관하게
 // 항상 재확인"하는 RECHECK_WINDOW_DAYS 로직이 있었다 — 낙찰 확정이 개찰 후
 // 며칠씩 늦어지는 걸 놓치지 않기 위해서였다. 이제는 모든 검색 기준이 애초에
-// "낙찰일"이고(executeScanRun의 AWARD_DATE_LOOKBACK_DAYS 참고), 매일 그 날의
-// 낙찰일을 찾을 때 개찰일 기준 최대 14일을 되짚어 확인하므로 이 문제가 이미
-// 해결된다 — 별도의 재확인 로직이 더 이상 필요 없다.
+// "낙찰일"이고(awardListDays 참고), 매일 최근 7일 치 낙찰 목록을 다시 받아
+// 그때 없던 건도 확인하므로 이 문제가 이미 해결된다 — 별도의 재확인 로직이 더 이상 필요 없다.
 export async function computeTargetDatesWithGapFill(
   adminUserId: number,
   instant: Date = new Date(),
@@ -365,6 +359,7 @@ export async function computeTargetDatesWithGapFill(
   return dates;
 }
 
+/** 이날 낙찰 정보가 등록된 건 전부(등록일 = 낙찰일). */
 export async function fetchAwardsForDate(date: KstDate, source: WorkSource): Promise<Record<string, unknown>[]> {
   const key = process.env.DATA_GO_KR_SERVICE_KEY;
   if (!key) throw new Error("DATA_GO_KR_SERVICE_KEY가 설정되지 않았습니다.");
@@ -376,7 +371,7 @@ export async function fetchAwardsForDate(date: KstDate, source: WorkSource): Pro
       `serviceKey=${formatServiceKey(key)}`,
       `pageNo=${page}`,
       "numOfRows=999",
-      "inqryDiv=2",
+      "inqryDiv=1",
       `inqryBgnDt=${date.compact}0000`,
       `inqryEndDt=${date.compact}2359`,
       "type=json",
@@ -740,13 +735,21 @@ export function selectCandidates(
 // 요구사항(2026-09-11 사용자 재지적: "입찰,개찰,낙찰 3가지를 정확히 구분해야
 // 한다 — 자동검색이든 기간 지정 재검색이든 모든 검색의 기준은 낙찰일이다.
 // 낙찰이 안 된 건에서 키워드를 검색할 필요 없다. 낙찰 된 건 >> 키워드가
-// 있는 건, 이 순서대로 하라"): 나라장터 낙찰정보 API는 개찰일자로만 조회할 수
-// 있으므로, run.targetDates(찾고자 하는 낙찰일들)보다 최대
-// AWARD_DATE_LOOKBACK_DAYS일 더 이전 개찰일까지 넓게 훑어 후보를 가져온 뒤,
+// 있는 건, 이 순서대로 하라"): 낙찰 정보 등록일로 목록을 받은 뒤(awardListDays),
 // 그중 실제 낙찰일(fnlSucsfDate)이 targetDates에 해당하는 것만 남긴다(아래
 // confirmedAwards 필터). 자동 스캔(매일 07시)·"지금 실행"·"기간 지정 재검색"
 // 전부 이 하나의 로직(executeScanRun)을 공유하므로 기준이 항상 낙찰일로
 // 통일된다 — 더 이상 흐름별로 구분할 필요가 없다.
+export function awardListDays(targetDateKeys: string[], includeLate: boolean, todayKey: string): KstDate[] {
+  if (targetDateKeys.length === 0) return [];
+  const sorted = [...targetDateKeys].sort();
+  // 등록이 하루 늦는 경우까지 본다. 매일 검색은 최근 며칠 치도 다시 받아 그때 없던 건을 찾는다.
+  const from = shiftKstDate(kstDateFromKey(sorted[0]!), includeLate ? -LATE_AWARD_DAYS : 0).key;
+  const next = shiftKstDate(kstDateFromKey(sorted[sorted.length - 1]!), 1).key;
+  const to = next < todayKey ? next : todayKey;
+  return buildDateRange(from, to > sorted[sorted.length - 1]! ? to : sorted[sorted.length - 1]!);
+}
+
 export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {}): Promise<DailyScanRun> {
   // 요구사항(2026-09-18 사용자 요청: "admin 과 msjbro 는 별도의 독립적인 id
   // 야... 두 아이디로 입력은 서로 영향을 미치지 않아"): 이 실행이 어느 계정
@@ -763,8 +766,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
     (max, key) => (key > max ? key : max),
     targetDateKeys[0] ?? minTargetKey,
   );
-  const lookbackStartKey = shiftKstDate(kstDateFromKey(minTargetKey), -AWARD_DATE_LOOKBACK_DAYS).key;
-  const fetchDates = targetDateKeys.length > 0 ? buildDateRange(lookbackStartKey, maxTargetKey) : [];
+  const fetchDates = awardListDays(targetDateKeys, run.triggerType === "schedule", kstToday(new Date()).key);
   const workSources = resolveWorkSources(settings.workCategories);
 
   let awardsFound = 0;
@@ -853,7 +855,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             noticeNumber: `${source} ${date.key}`,
             noticeName: `${source} 낙찰 목록`,
             fileName: "",
-            reason: `${source} 낙찰 목록(${date.key} 개찰분)`,
+            reason: `${source} 낙찰 목록(${date.key} 등록분)`,
           });
         }
       }
