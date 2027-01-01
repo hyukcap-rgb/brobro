@@ -5,6 +5,7 @@ import { pool } from "@workspace/db";
 import { logger } from "./logger";
 import { ensurePendingTables, pendingCounts } from "./pending-store";
 import { SEED_FROM } from "./pending-lookups";
+import { getAppSettings } from "./settings";
 
 /** 서버를 다시 띄우면 돌던 실행이 이 글과 함께 "실패"로 남는다(daily-scan.ts recoverOrphanedScanRuns). */
 const RESTARTED = "서버 재시작으로 스캔이 중단되었습니다.";
@@ -93,6 +94,7 @@ export async function logRunViews(): Promise<void> {
         const view = viewOfRun(row, recheck.has(row.id));
         return { id: row.id, before: row.errorMessage?.slice(0, 80) ?? null, status: view.status, waiting: view.waitingCount, error: view.errorMessage?.slice(0, 80) ?? null, recheck: view.recheck };
       });
-    logger.info({ adminUserId: admin, pending: await pendingSummary(admin), runs }, "실행 기록 표시: 최근 10건");
+    const mailRecipients = (await getAppSettings(admin)).notificationEmails.length;
+    logger.info({ adminUserId: admin, mailRecipients, pending: await pendingSummary(admin), runs }, "실행 기록 표시: 최근 10건");
   }
 }

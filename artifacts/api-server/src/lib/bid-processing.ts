@@ -23,7 +23,7 @@ import { eq } from "drizzle-orm";
 import { db, businessContactCacheTable, govCorpCacheTable } from "@workspace/db";
 import { logger } from "./logger";
 import { kstToday } from "./kr-holidays";
-import { assertOperationAvailable, isDailyLimitResponse, noteOperationResult, QuotaExceededError, recordDataGoKrCall } from "./api-quota";
+import { operationOf, assertOperationAvailable, isDailyLimitResponse, noteOperationResult, QuotaExceededError, recordDataGoKrCall } from "./api-quota";
 import {
   command,
   decodeXml,
@@ -73,6 +73,18 @@ class CircuitOpenError extends Error {
     this.name = "CircuitOpenError";
   }
 }
+
+// 나라장터 조회 서버에 아예 연결되지 않은 것은 그 공고의 문제가 아니다(2027-01-01: 연결이 끊긴 2분 사이에 남은 공고
+// 1만 3천여 건을 한 번씩 헛시도하고 실패 횟수까지 올렸다). 이런 오류에 표시를 달아, 못 본 공고 다시 보기가 바로 쉬고
+// 횟수에 넣지 않게 한다. 첨부파일 하나를 못 내려받은 것은 그 파일만의 문제일 수 있어, 이어서 실패해 쉬게 된 때만 표시한다.
+const OUTAGE = Symbol("outage");
+const markOutage = <E extends Error>(error: E): E => Object.assign(error, { [OUTAGE]: true });
+export const isOutageError = (error: unknown): boolean => error instanceof Error && OUTAGE in error;
+let lastSuccessAt = 0;
+/** 나라장터(조회 서버나 첨부파일)가 마지막으로 답한 시각(ms). */
+export const lastNetworkSuccess = (): number => lastSuccessAt;
+/** 연결 장애로 쉬는 중이면 다시 시도할 시각(ms), 아니면 0. */
+export const networkPausedUntil = (): number => (networkCircuit.openUntil > Date.now() ? networkCircuit.openUntil : 0);
 
 export function describeError(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
@@ -128,8 +140,10 @@ export function describeError(error: unknown): string {
 
 function assertCircuitAvailable(): void {
   if (networkCircuit.openUntil > Date.now()) {
-    throw new CircuitOpenError(
-      `나라장터 외부 연결 회로가 일시 중지되었습니다 (${new Date(networkCircuit.openUntil).toISOString()}까지). 마지막 오류: ${networkCircuit.lastError}`,
+    throw markOutage(
+      new CircuitOpenError(
+        `나라장터 외부 연결 회로가 일시 중지되었습니다 (${new Date(networkCircuit.openUntil).toISOString()}까지). 마지막 오류: ${networkCircuit.lastError}`,
+      ),
     );
   }
   if (networkCircuit.openUntil) {
@@ -148,14 +162,13 @@ function recordNetworkFailure(error: unknown): never {
       { networkError: detail, circuitOpenUntil: new Date(networkCircuit.openUntil).toISOString() },
       "Government API network circuit opened",
     );
-    throw new CircuitOpenError(
-      `나라장터 외부 연결 장애로 회로를 일시 중지했습니다. ${detail}`,
-    );
+    throw markOutage(new CircuitOpenError(`나라장터 외부 연결 장애로 회로를 일시 중지했습니다. ${detail}`));
   }
   throw new Error(detail);
 }
 
 function recordNetworkSuccess(): void {
+  lastSuccessAt = Date.now();
   networkCircuit.consecutiveFailures = 0;
   networkCircuit.openUntil = 0;
   networkCircuit.lastError = "";
@@ -662,7 +675,11 @@ export async function requestBuffer(url: string, timeoutMs = 45_000, redirects =
     return response;
   } catch (error) {
     if (error instanceof CircuitOpenError) throw error;
-    return recordNetworkFailure(error);
+    try {
+      return recordNetworkFailure(error);
+    } catch (failure) {
+      throw operationOf(url) ? markOutage(failure as Error) : failure;
+    }
   }
 }
 

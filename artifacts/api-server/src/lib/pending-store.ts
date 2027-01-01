@@ -5,6 +5,7 @@
 // 때만 지운다. 다시 보는 일은 pending-lookups.ts가 한다.
 import { pool } from "@workspace/db";
 import { QuotaExceededError } from "./api-quota";
+import { isOutageError, lastNetworkSuccess } from "./bid-processing";
 import { logger } from "./logger";
 
 /** daily: 매일 검색이 못 본 것(찾으면 다음 결과 메일에 넣는다) / backlog: 11~12월 누락분(모음 엑셀로 보낸다). */
@@ -22,8 +23,19 @@ export interface PendingEntry {
   error: unknown;
 }
 
-/** 한도 초과가 아닌 이유로 이만큼 실패하면 그만두고 메일에 알린다. */
+/** 한도 초과나 연결 끊김이 아닌 이유로 이만큼 실패하면 그만두고 메일에 알린다. */
 export const MAX_ATTEMPTS = 8;
+export const OUTAGE_REASON = "나라장터 연결 끊김";
+
+/**
+ * 이번 실패를 공고별 횟수에 넣을 것인가. 한도 초과와 연결 끊김은 공고 탓이 아니므로 넣지 않는다. 다만 지난번에도 연결
+ * 끊김으로 못 봤고 그 사이 다른 공고는 됐다면, 이 공고만 계속 멈추는 것이므로 넣는다(끝없이 되풀이하지 않게).
+ */
+export function countsAsAttempt(error: unknown, previous: { reason: string | null; lastTriedAt: Date | null } | undefined, networkOkAt: number): boolean {
+  if (error instanceof QuotaExceededError) return false;
+  if (!isOutageError(error)) return true;
+  return previous?.reason === OUTAGE_REASON && previous.lastTriedAt !== null && previous.lastTriedAt.getTime() < networkOkAt;
+}
 
 let ready: Promise<unknown> | null = null;
 export async function ensurePendingTables(): Promise<void> {
@@ -65,7 +77,16 @@ export async function ensureOneOffTable(): Promise<void> {
 export async function savePending(entry: PendingEntry): Promise<void> {
   await ensurePendingTables();
   const quota = entry.error instanceof QuotaExceededError;
-  const reason = quota ? "하루 호출 한도 초과" : (entry.error instanceof Error ? entry.error.message : String(entry.error)).slice(0, 300);
+  const outage = isOutageError(entry.error);
+  let counted = !quota;
+  if (outage) {
+    const { rows } = await pool.query<{ reason: string | null; lastTriedAt: Date | null }>(
+      'SELECT reason, last_tried_at AS "lastTriedAt" FROM pending_lookups WHERE admin_user_id = $1 AND key = $2',
+      [entry.adminUserId, entry.key],
+    );
+    counted = countsAsAttempt(entry.error, rows[0], lastNetworkSuccess());
+  }
+  const reason = quota ? "하루 호출 한도 초과" : outage ? OUTAGE_REASON : (entry.error instanceof Error ? entry.error.message : String(entry.error)).slice(0, 300);
   await pool.query(
     `INSERT INTO pending_lookups (admin_user_id, key, kind, source, award, award_date, origin, reason, attempts, last_tried_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
@@ -73,7 +94,7 @@ export async function savePending(entry: PendingEntry): Promise<void> {
        reason = excluded.reason, last_tried_at = now(), award = excluded.award,
        attempts = pending_lookups.attempts + excluded.attempts,
        gave_up_at = CASE WHEN pending_lookups.attempts + excluded.attempts >= $10 THEN COALESCE(pending_lookups.gave_up_at, now()) END`,
-    [entry.adminUserId, entry.key, entry.kind, entry.source, JSON.stringify(entry.award), entry.awardDate, entry.origin, reason, quota ? 0 : 1, MAX_ATTEMPTS],
+    [entry.adminUserId, entry.key, entry.kind, entry.source, JSON.stringify(entry.award), entry.awardDate, entry.origin, reason, counted ? 1 : 0, MAX_ATTEMPTS],
   );
 }
 
@@ -144,7 +165,7 @@ export async function nextPendingBatch(kind: "notice" | "awards", sources: strin
   if (sources.length === 0) return null;
   await ensurePendingTables();
   const eligible = `kind = $1 AND source = ANY($2) AND gave_up_at IS NULL
-    AND (attempts = 0 OR last_tried_at IS NULL OR last_tried_at < now() - interval '30 minutes')`;
+    AND ((attempts = 0 AND reason IS DISTINCT FROM '${OUTAGE_REASON}') OR last_tried_at IS NULL OR last_tried_at < now() - interval '30 minutes')`;
   const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin; source: string }>(
     `SELECT admin_user_id AS "adminUserId", origin, source FROM pending_lookups WHERE ${eligible}
       ORDER BY (origin = 'daily') DESC, key DESC, admin_user_id LIMIT 1`,
@@ -158,6 +179,12 @@ export async function nextPendingBatch(kind: "notice" | "awards", sources: strin
     [kind, [source], owner.adminUserId, owner.origin, limit],
   );
   return { ...owner, rows };
+}
+
+/** 이 가운데 아직 끝까지 보지 못한 것의 수. */
+export async function countUnresolved(adminUserId: number, keys: string[]): Promise<number> {
+  const { rows } = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM pending_lookups WHERE admin_user_id = $1 AND key = ANY($2)", [adminUserId, keys]);
+  return rows[0]?.n ?? 0;
 }
 
 export async function pendingCounts(adminUserId?: number): Promise<{ daily: number; backlog: number; gaveUp: number }> {

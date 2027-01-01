@@ -1081,7 +1081,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: 첨부파일 다운로드 실패");
               if (shouldReportUnread(attachment.name)) {
                 funnel.unreadBoqFiles += 1;
-                downloadFailed = error;
+                downloadFailed ??= error;
                 reportIssue("unread", attachment.name, "내려받지 못함(자동으로 다시 시도함)");
               }
               continue;
@@ -1918,7 +1918,10 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
     // 없었고, 못 읽은 내역서 안내도 함께 사라졌다. 검색이 실패한 날도 실패했다고 알린다(사용자가 중지한 것은 제외).
     if (run.status !== "completed" && run.status !== "failed") return;
     const settings = await getAppSettings(run.adminUserId);
-    if (settings.notificationEmails.length === 0) return;
+    if (settings.notificationEmails.length === 0) {
+      logger.info({ runId: run.id, adminUserId: run.adminUserId, matches: run.matchesFound }, "일일 검색결과 메일: 이 계정은 설정에 받는 사람이 없어 보내지 않음");
+      return;
+    }
     // 지난 자동 검색이 못 봤다가 그 뒤 다시 본 공고에서 찾은 것도 이번 메일에 함께 넣는다(따로 메일을 더 보내지 않는다).
     const lateRuns = await listLateRuns(run.adminUserId, run.id);
     const lateMatches = (await Promise.all(lateRuns.map((id) => listAwardedMatchesForRun(id)))).flat();

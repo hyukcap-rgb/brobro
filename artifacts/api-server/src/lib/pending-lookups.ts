@@ -4,6 +4,7 @@
 // 남은 만큼 쓴다. 다 쓰면 다음 날 이어서 한다. 자동 검색이나 사용자가 돌린 검색이 시작되면 바로 비켜 준다.
 import { adminUsersTable, db, pool } from "@workspace/db";
 import { backlogAllowance, getApiQuotaStatus } from "./api-quota";
+import { networkPausedUntil } from "./bid-processing";
 import { UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import {
   awardNoticeNumber,
@@ -21,8 +22,10 @@ import { logger } from "./logger";
 import { lookupUrls } from "./notice-bulk";
 import {
   addPendingNotices,
+  countUnresolved,
   endPendingRun,
   ensureOneOffTable,
+  ensurePendingTables,
   isStopping,
   nextPendingBatch,
   pendingCounts,
@@ -53,6 +56,7 @@ const dateOf = (key: string) => buildDateRange(key, key)[0]!;
 async function refetchAwards(batch: PendingBatch): Promise<void> {
   const settings = await getAppSettings(batch.adminUserId);
   for (const row of batch.rows) {
+    if (networkPausedUntil()) return;
     const { openDate, targetDates } = row.award as { openDate: string; targetDates: string[] };
     try {
       const source = row.source as WorkSource;
@@ -87,6 +91,16 @@ async function queueCandidates(
   return added;
 }
 
+/**
+ * 한 묶음을 돈 뒤 바로 다음 묶음으로 갈 것인가. busy면 5분 뒤에 다시 깨어난다. 다른 검색에 자리를 내줬거나(그 검색이 먼저
+ * 시작돼야 한다), 연결이 끊겼거나, 하나도 끝까지 못 봤으면 쉰다. 본 건수(candidatesChecked)에는 못 본 공고도 들어 있어
+ * 그것으로 정하면 연결이 끊긴 동안 남은 공고를 모두 헛시도한다.
+ */
+export function afterBatch(run: { status: string; yielded: boolean; paused: boolean; resolved: number }): "done" | "busy" | "cancelled" {
+  if (run.status === "cancelled") return "cancelled";
+  return run.status === "completed" && !run.yielded && !run.paused && run.resolved > 0 ? "done" : "busy";
+}
+
 async function recheckNotices(batch: PendingBatch, mayCall: (url: string) => boolean): Promise<"done" | "busy" | "cancelled"> {
   // 남겨 둔 뒤에 설정(업무구분, 최소 공사 규모)이 바뀌어 이제 대상이 아닌 공고는 지운다.
   const settings = await getAppSettings(batch.adminUserId);
@@ -110,20 +124,18 @@ async function recheckNotices(batch: PendingBatch, mayCall: (url: string) => boo
     await registerPendingRun(run.id, batch.adminUserId, batch.origin);
     const awards: Partial<Record<WorkSource, Record<string, unknown>[]>> = {};
     for (const row of rows) (awards[row.source as WorkSource] ??= []).push(row.award);
-    // 다시 볼 시각이 지나면(05:30, 23:50) 하던 공고까지만 보고 멈춘다.
+    // 다시 볼 시각이 지나거나(05:30, 23:50) 나라장터 연결이 끊기면 하던 공고까지만 보고 멈춘다.
     const done = await executeScanRun(run, {
-      pending: { origin: batch.origin, awards, mayCall, shouldStop: () => isStopping(run.id) || !isBacklogTime(new Date(), true, false) },
+      pending: { origin: batch.origin, awards, mayCall, shouldStop: () => isStopping(run.id) || networkPausedUntil() > 0 || !isBacklogTime(new Date(), true, false) },
     });
     const left = await pendingCounts();
+    const resolved = rows.length - (await countUnresolved(batch.adminUserId, rows.map((row) => row.key)));
+    const paused = networkPausedUntil();
     logger.info(
-      { runId: run.id, adminUserId: batch.adminUserId, origin: batch.origin, dates: [dates[0], dates[dates.length - 1]], asked: rows.length, status: done.status, checked: done.candidatesChecked, matchesFound: done.matchesFound, left },
+      { runId: run.id, adminUserId: batch.adminUserId, origin: batch.origin, dates: [dates[0], dates[dates.length - 1]], asked: rows.length, status: done.status, checked: done.candidatesChecked, resolved, matchesFound: done.matchesFound, left, ...(paused ? { pausedUntil: new Date(paused).toISOString() } : {}) },
       "못 본 공고: 한 묶음 끝",
     );
-    if (done.status === "cancelled") return "cancelled";
-    // 다른 검색에 자리를 내줬으면 바로 다음 묶음을 시작하지 않는다. 그 검색이 먼저 시작돼야 한다.
-    if (isStopping(run.id)) return "busy";
-    // 하나도 못 봤으면 같은 묶음을 바로 되풀이하지 않고 5분 뒤에 다시 한다.
-    return done.status === "completed" && done.candidatesChecked > 0 ? "done" : "busy";
+    return afterBatch({ status: done.status, yielded: isStopping(run.id), paused: paused > 0, resolved });
   } finally {
     endPendingRun(run.id);
   }
@@ -136,6 +148,12 @@ export async function runPendingOnce(): Promise<void> {
   for (;;) {
     const quota = await getApiQuotaStatus();
     if (!isBacklogTime(new Date(), quota.dailyScanDone, quota.dailyScanRunning)) return;
+    const paused = networkPausedUntil();
+    if (paused) {
+      logger.info({ until: new Date(paused).toISOString() }, "못 본 공고: 나라장터 연결이 끊겨 쉬는 중");
+      return;
+    }
+    await undoOutageAttempts();
     await seedBacklog();
     const awards = await nextPendingBatch("awards", SOURCES, 20);
     if (awards) await refetchAwards(awards);
@@ -164,6 +182,25 @@ const SEED_TO = "2026-12-30";
 export const DAILY_FROM = "2026-12-30";
 /** 개찰일 기준으로 채웠던 것과 구분하는 단계 이름. */
 const SEED_DONE_STEP = "all-registered";
+
+/** 2027-01-01 09:09~09:10 연결이 끊긴 동안 헛시도로 올라간 횟수를 한 번만 되돌린다. */
+async function undoOutageAttempts(): Promise<void> {
+  await ensureOneOffTable();
+  await ensurePendingTables();
+  const step = "outage-2027-01-01";
+  const { rows: done } = await pool.query("SELECT 1 FROM one_off_job_steps WHERE job = $1 AND step = $2", [SEED_JOB, step]);
+  if (done.length > 0) return;
+  const { rows: before } = await pool.query(
+    "SELECT attempts, count(*)::int AS notices, count(gave_up_at)::int AS \"gaveUp\" FROM pending_lookups GROUP BY attempts ORDER BY attempts",
+  );
+  const undone = await pool.query(
+    `UPDATE pending_lookups SET attempts = 0, gave_up_at = NULL, last_tried_at = NULL
+      WHERE attempts > 0 AND (reason LIKE '%외부 연결 회로%' OR reason LIKE '%외부 연결 장애%' OR reason LIKE '%ETIMEDOUT, hostname=apis.data.go.kr%')`,
+  );
+  const result = { before, undone: undone.rowCount ?? 0 };
+  await pool.query("INSERT INTO one_off_job_steps (job, step, result) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [SEED_JOB, step, JSON.stringify(result)]);
+  logger.info(result, "못 본 공고: 연결이 끊긴 동안의 헛시도 횟수를 되돌림");
+}
 
 export async function seedFinished(): Promise<boolean> {
   await ensureOneOffTable();

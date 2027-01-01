@@ -10,11 +10,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { UNDECIDED_QUANTITY_TEXT } from "../src/lib/boq-check";
 import { isDailyLimitResponse, mayUseForBacklog, operationOf, QuotaExceededError } from "../src/lib/api-quota";
-import { ATCH_FILES_KEY, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
+import { ATCH_FILES_KEY, isOutageError, networkPausedUntil, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
 import { awardListDays, awardNoticeNumber, buildDateRange, fetchAwardsForDate, lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
 import { buildHtml } from "../src/lib/mailer";
 import { planDays, prefetchNotices } from "../src/lib/notice-bulk";
-import { isBacklogTime } from "../src/lib/pending-lookups";
+import { afterBatch, isBacklogTime } from "../src/lib/pending-lookups";
+import { countsAsAttempt, OUTAGE_REASON } from "../src/lib/pending-store";
 import { splitRunMessage, viewOfRun } from "../src/lib/scan-run-view";
 
 const LIMITED = JSON.stringify({
@@ -26,7 +27,7 @@ process.env.DATA_GO_KR_SERVICE_KEY = "test";
 for (const name of ["HTTPS_PROXY", "https_proxy"]) delete process.env[name];
 
 /** 나라장터 대신 답하는 가짜 서버. 부른 주소를 적어 둔다. */
-function fakeServer(answer: (url: URL) => { status?: number; body: string }): { calls: string[]; restore: () => void } {
+function fakeServer(answer: (url: URL) => { status?: number; body: string } | Error): { calls: string[]; restore: () => void } {
   const original = https.request;
   const calls: string[] = [];
   (https as unknown as { request: unknown }).request = (url: URL, _options: unknown, done: (response: unknown) => void) => {
@@ -34,7 +35,9 @@ function fakeServer(answer: (url: URL) => { status?: number; body: string }): { 
     request.destroy = () => undefined;
     request.end = () => {
       calls.push(String(url));
-      const { status = 200, body } = answer(url);
+      const reply = answer(url);
+      if (reply instanceof Error) return void setImmediate(() => request.emit("error", reply));
+      const { status = 200, body } = reply;
       const incoming = Readable.from([Buffer.from(body)]) as Readable & Record<string, unknown>;
       incoming.statusCode = status;
       incoming.headers = {};
@@ -246,4 +249,42 @@ test("실행 기록: 한도 때문에 미뤄 둔 것은 오류로 보이지 않�
   assert.equal(viewOfRun(restarted, true).status, "cancelled", "다시 보기는 스스로 이어 간다");
   assert.equal(viewOfRun({ status: "failed", errorMessage: before, targetDates: ["2026-12-29"] }, false).errorMessage, before);
   assert.equal(viewOfRun({ status: "completed", errorMessage: before, targetDates: ["2026-09-10"] }, false).errorMessage, before, "다시 보기로 넘기지 않은 옛 실행");
+});
+
+// 연결 장애 상태가 남으므로 이 파일의 마지막 테스트여야 한다.
+test("나라장터 연결이 끊기면 바로 쉬고, 공고별 실패 횟수에 넣지 않는다", async () => {
+  // 2027-01-01 09:09: 연결이 끊긴 2분 사이에 남은 공고 전부를 한 번씩 헛시도하고 횟수를 올렸다.
+  const timeout = () => Object.assign(new Error("요청 시간 제한 45000ms 초과"), { code: "ETIMEDOUT" });
+  const server = fakeServer(timeout);
+  const fail = (url: string) => requestBuffer(url).then(() => null, (error: unknown) => error);
+  const api = `https://apis.data.go.kr/1230000/ad/BidPublicInfoService/${CNSTWK}?a=1`;
+  try {
+    const file = await fail("https://www.g2b.go.kr/file/1");
+    assert.equal(isOutageError(file), false, "파일 하나를 못 받은 것은 그 공고의 실패다");
+    assert.equal(countsAsAttempt(file, undefined, 0), true);
+    const first = await fail(api);
+    assert.equal(isOutageError(first), true);
+    assert.equal(countsAsAttempt(first, undefined, 0), false);
+    assert.equal(networkPausedUntil(), 0);
+    await fail(api);
+    assert.ok(networkPausedUntil() > Date.now(), "세 번 이어서 실패하면 쉰다");
+    const calls = server.calls.length;
+    const blocked = await lookup({ fetchDetail: async () => void (await requestBuffer(api)) as never });
+    assert.equal(server.calls.length, calls, "쉬는 동안에는 부르지 않는다");
+    assert.equal(blocked.failed, "detail");
+    assert.equal(blocked.failed !== null && countsAsAttempt(blocked.error, undefined, 0), false);
+    // 다른 조회는 되는데 이 공고만 또 멈추면 센다.
+    const before = { reason: OUTAGE_REASON, lastTriedAt: new Date(1000) };
+    assert.equal(countsAsAttempt(first, before, 2000), true);
+    assert.equal(countsAsAttempt(first, before, 500), false);
+    assert.equal(countsAsAttempt(new QuotaExceededError("한도"), before, 2000), false);
+  } finally {
+    server.restore();
+  }
+  const run = { status: "completed", yielded: false, paused: false, resolved: 300 };
+  assert.equal(afterBatch(run), "done");
+  assert.equal(afterBatch({ ...run, resolved: 0 }), "busy", "본 척만 하고 하나도 못 봤으면 다음 묶음으로 가지 않는다");
+  assert.equal(afterBatch({ ...run, paused: true }), "busy");
+  assert.equal(afterBatch({ ...run, yielded: true }), "busy");
+  assert.equal(afterBatch({ ...run, status: "cancelled" }), "cancelled");
 });
