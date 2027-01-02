@@ -24,6 +24,12 @@ export interface PendingEntry {
   error: unknown;
 }
 
+/**
+ * 12/29까지 낙찰된 옛 누락분을 다시 볼 것인가. 2027-01-02 사용자 말 "더 나올 수 있는건 소용없으니"로 껐다. 보관함에는 그대로
+ * 남아 있어, 환경변수 RECHECK_BACKLOG=on을 넣으면 멈춘 데부터 이어서 본다(놓친 공고 모음 최종 메일도 함께 켜진다).
+ */
+export const recheckBacklog = (): boolean => process.env.RECHECK_BACKLOG === "on";
+
 /** 한도 초과나 연결 끊김이 아닌 이유로 이만큼 실패하면 그만두고 메일에 알린다. */
 export const MAX_ATTEMPTS = 8;
 export const OUTAGE_REASON = "나라장터 연결 끊김";
@@ -165,7 +171,7 @@ export interface PendingBatch {
 export async function nextPendingBatch(kind: "notice" | "awards", sources: string[], limit: number): Promise<PendingBatch | null> {
   if (sources.length === 0) return null;
   await ensurePendingTables();
-  const eligible = `kind = $1 AND source = ANY($2) AND gave_up_at IS NULL
+  const eligible = `${recheckBacklog() ? "" : "origin = 'daily' AND "}kind = $1 AND source = ANY($2) AND gave_up_at IS NULL
     AND ((attempts = 0 AND reason IS DISTINCT FROM '${OUTAGE_REASON}') OR last_tried_at IS NULL OR last_tried_at < now() - interval '30 minutes')`;
   const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin; source: string }>(
     `SELECT admin_user_id AS "adminUserId", origin, source FROM pending_lookups WHERE ${eligible}

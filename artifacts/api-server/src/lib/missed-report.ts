@@ -8,7 +8,7 @@ import { UNDECIDED_QUANTITY_TEXT } from "./boq-check";
 import { logger } from "./logger";
 import { sendMailToOwner } from "./mailer";
 import { SEED_JOB, seedFinished } from "./pending-lookups";
-import { ensureOneOffTable, pendingCounts } from "./pending-store";
+import { ensureOneOffTable, pendingCounts, recheckBacklog } from "./pending-store";
 import { writeXlsx, type XlsxCell, type XlsxSheet } from "./xlsx-writer";
 
 /** 누락분 다시 검색을 시작한 시각. 이 뒤에 다시 검색이 만든 결과만 모은다. */
@@ -312,6 +312,10 @@ async function tick(): Promise<boolean> {
 }
 
 export function startMissedReport(): void {
+  if (!recheckBacklog()) {
+    logger.info("놓친 부직포 모음 최종 메일: 꺼 둠(옛 누락분 다시 보기를 멈춤)");
+    return;
+  }
   const run = async () => {
     let finished = false;
     try {

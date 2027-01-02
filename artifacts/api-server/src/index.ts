@@ -1,4 +1,3 @@
-import { startAwardAudit } from "./lib/award-audit";
 import { logAutoScanScope } from "./lib/auto-scan";
 import app from "./app";
 import { logger } from "./lib/logger";
@@ -134,7 +133,6 @@ ensureSchema()
   .then(() => void logRunViews().catch((error) => logger.warn({ err: error }, "실행 기록 표시 확인 실패(무시)")))
   .then(() => void logAutoScanScope().catch((error) => logger.warn({ err: error }, "계정별 검색 범위 확인 실패(무시)")))
   .then(() => startMissedReport())
-  .then(() => startAwardAudit())
   .then(() => maybeSendTestEmail())
   .then(async () => {
     // RESEND_SCAN_EMAIL_DATE=YYYY-MM-DD 가 있으면 그날 자동 스캔 결과 메일을 1회 재발송.
