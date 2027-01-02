@@ -113,14 +113,15 @@ test("3. 못 본 공고는 이름을 적고, 많으면 부직포가 들어갈 �
     ...Array.from({ length: 12 }, (_, i) => notice(`B${i}`, "no_boq", `증축공사 ${i}`, 1e8 + i)),
     notice("U", "unread", "저수지 <보강>", 2e9, "내역서.xlsx(파일을 열지 못함)"), notice("A", "no_attachment", "공원 조성", 1e9), notice("G", "gave_up", "옹벽 보수", 1e9, "조회 실패"),
     notice("F", "found", "제방 축조", 1e9, "다른 파일을 못 읽음: 2공구.zip"), notice("N", "none", "도로 확장", 1e9), notice("X", "excluded", "수로 정비", 1e9, "관급자재"),
+    notice("M", "excluded", "작은 배수로", 1e9, "총 99㎡로 1,000㎡ 이하"),
     notice("S", "excluded", "설정으로 뺀 공사", 1e9, "설정한 공종이 아님"),
   ];
   const html = buildOutcomeSection(["1/1 낙찰 공사 21건 = …"], rows);
-  for (const text of ["저수지 &lt;보강&gt;", "파일을 열지 못함", "공원 조성", "옹벽 보수", "2공구.zip", "수로 정비", "첨부에 내역서가 없는 공고 15건", "외 5건"]) assert.ok(html.includes(text), text);
+  for (const text of ["저수지 &lt;보강&gt;", "파일을 열지 못함", "공원 조성", "옹벽 보수", "2공구.zip", "수로 정비", "첨부에 내역서가 없는 공고 15건", "외 5건", "1,000㎡ 이하라 뺀 공고 1건"]) assert.ok(html.includes(text), text);
   assert.ok(html.indexOf("큰 도로 포장") < html.indexOf("작은 하천 정비") && html.indexOf("작은 하천 정비") < html.indexOf("증축공사"));
-  assert.ok(!html.includes("전기공사") && !html.includes("도로 확장") && !html.includes("설정으로 뺀 공사"));
+  assert.ok(!html.includes("전기공사") && !html.includes("도로 확장") && !html.includes("설정으로 뺀 공사") && !html.includes("작은 배수로"));
   const sheets = buildOutcomeSheets(rows);
-  assert.deepEqual(sheets.map((sheet) => sheet.rows.length), [19, 2, rows.length]);
+  assert.deepEqual(sheets.map((sheet) => sheet.rows.length), [19, 3, rows.length]);
   const file = await writeXlsx(sheets, "outcome_test");
   try {
     assert.match(execFileSync("unzip", ["-p", file, "xl/worksheets/sheet1.xml"], { encoding: "utf8" }), /청사 전기공사/);

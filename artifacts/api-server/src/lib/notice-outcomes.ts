@@ -5,7 +5,7 @@
 import { pool } from "@workspace/db";
 import { kstToday } from "./kr-holidays";
 import { logger } from "./logger";
-import { addPendingNotices, ensurePendingTables, resolvePending } from "./pending-store";
+import { addPendingNotices, ensureOneOffTable, ensurePendingTables, resolvePending } from "./pending-store";
 
 export type Outcome = "found" | "none" | "excluded" | "check" | "unread" | "no_boq" | "no_attachment";
 export const OUTCOME_LABEL: Record<Outcome, string> = {
@@ -136,10 +136,13 @@ export async function loadStates(adminUserId: number, keys: string[]): Promise<{
   return { outcomes: new Map(done.rows.map((row) => [row.key, row.outcome])), waiting: new Map(left.rows.map((row) => [row.key, row.gaveUp])) };
 }
 
-/** 2027-01-02에 파일 이름 없이 적은 "내역서 없음" 결론을 지워 다시 보게 한다. 남은 것이 없으면 아무 일도 하지 않는다. */
-export async function dropUnnamedNoBoq(adminUserId: number): Promise<void> {
+/** 한 번만: 파일 안에 글자만 있다고 적은 결론을 지워, 어느 시트에 있는지 적히도록 다시 보게 한다(2027-01-02). */
+export async function redecideUnnamedSheets(adminUserId: number): Promise<void> {
   await ensureOutcomeTable();
-  await pool.query("DELETE FROM notice_outcomes WHERE admin_user_id = $1 AND outcome = 'no_boq' AND position($2 in reason) = 0", [adminUserId, FILES_PREFIX]);
+  await ensureOneOffTable();
+  const step = `sheet-names#${adminUserId}`;
+  const { rowCount } = await pool.query("INSERT INTO one_off_job_steps (job, step) VALUES ('notice-outcomes', $1) ON CONFLICT DO NOTHING", [step]);
+  if (rowCount) await pool.query("DELETE FROM notice_outcomes WHERE admin_user_id = $1 AND outcome = 'excluded' AND reason LIKE '%파일 안에 글자만 있음%'", [adminUserId]);
 }
 
 /** 사람이 봐야 하는 공고와 뺀 이유를 로그에 남긴다. 판정이 맞는지 나중에 확인하는 데 쓴다. */

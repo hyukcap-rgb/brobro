@@ -20,7 +20,7 @@ import {
 import { logSettlement, reconcileRecentAwards } from "./award-reconcile";
 import { splitAutoScan } from "./auto-scan";
 import { BELOW_MIN_BUDGET } from "./daily-scan";
-import { dropUnnamedNoBoq, recordOutcome, requeueNoAttachment } from "./notice-outcomes";
+import { redecideUnnamedSheets, recordOutcome, requeueNoAttachment } from "./notice-outcomes";
 import { kstToday, shiftKstDate } from "./kr-holidays";
 import { logger } from "./logger";
 import { lookupUrls } from "./notice-bulk";
@@ -155,7 +155,7 @@ async function dailyUpkeep(dailyScanDone: boolean): Promise<void> {
   const admins = await db.select({ id: adminUsersTable.id, username: adminUsersTable.username }).from(adminUsersTable).orderBy(adminUsersTable.id);
   for (const admin of splitAutoScan(admins).on) {
     const settings = await getAppSettings(admin.id);
-    await dropUnnamedNoBoq(admin.id);
+    await redecideUnnamedSheets(admin.id);
     await reconcileRecentAwards(admin.id, settings, resolveWorkSources(settings.workCategories), false);
     await requeueNoAttachment(admin.id);
   }

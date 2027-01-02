@@ -33,11 +33,14 @@ export function buildOutcomeSection(days: string[], rows: ListedNotice[]): strin
         }</p>`;
   const sorted = [...rows].sort(byLikelihood);
   const review = sorted.filter(needsReview);
+  const excluded = sorted.filter((row) => row.kind === "excluded" && !row.reason.includes("설정한"));
+  const small = (row: ListedNotice) => /^총 [\d,]+㎡로 1,000㎡ 이하$/.test(row.reason);
   return (
     (days.length > 0 ? `<p style="margin-top:14px;font-size:13px;"><b>받은 공고와 결론</b><br>${days.map(escapeHtml).join("<br>")}</p>` : "") +
     GROUPS.map(({ title, kinds }) => section(title, review.filter((row) => kinds.includes(row.kind)))).join("") +
-    section("내역서에 키워드가 있지만 이유가 있어 뺀 공고", // 설정(금액, 공종)에 걸린 것은 키워드를 보지 않은 것이라 엑셀에만 적는다.
-      sorted.filter((row) => row.kind === "excluded" && !row.reason.includes("설정한")))
+    // 설정(금액, 공종)에 걸린 것은 키워드를 보지 않은 것이라 엑셀에만 적고, 1,000㎡ 이하는 건수만 적는다.
+    section("내역서에 키워드가 있지만 소요량이 아니라고 보고 뺀 공고", excluded.filter((row) => !small(row))) +
+    (excluded.some(small) ? `<p style="margin-top:14px;font-size:13px;">총 1,000㎡ 이하라 뺀 공고 ${excluded.filter(small).length.toLocaleString("ko-KR")}건은 엑셀에 있습니다.</p>` : "")
   );
 }
 

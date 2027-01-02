@@ -68,12 +68,26 @@ test("이중 확인: 글자 추출이 시트를 통째로 빠뜨려도 파일 �
     assert.equal(await rawFileHasKeyword(xlsx, ["필터매트"]), false);
     assert.equal(await rawFileHasKeyword(path.join(FIXTURES, "boq.xls"), KEYWORDS), true);
     const base = { attachmentName: "내역서.xlsx", segments: [{ text: "표지" }], keywords: KEYWORDS, excludedReason: null };
-    assert.equal((await crossCheckFile({ ...base, filePath: xlsx, settled: false })).kind, "outside");
+    assert.equal((await crossCheckFile({ ...base, filePath: xlsx, settled: false })).kind, "suspect", "이름이 내역서인 시트를 통째로 안 읽었으면 직접 보라고 올린다");
     assert.equal((await crossCheckFile({ ...base, filePath: xlsx, settled: true })).kind, "none");
   } finally {
     await rm(xlsx, { force: true });
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("이중 확인: 읽지 않은 시트에만 있으면 시트 이름을 적고, 내역서 시트면 직접 보라고 올린다", async () => {
+  const sheet = (name: string, item: string) => ({ name, headers: ["품명", "수량"], widths: [20, 10], rows: [[item, 5000]] });
+  const check = async (...sheets: ReturnType<typeof sheet>[]) => {
+    const filePath = await writeXlsx(sheets, "sheet_names");
+    try {
+      return await crossCheckFile({ filePath, attachmentName: "내역서.xlsx", segments: [{ text: "터파기" }], keywords: KEYWORDS, settled: false, excludedReason: null });
+    } finally {
+      await rm(filePath, { force: true });
+    }
+  };
+  assert.deepEqual(await check(sheet("공내역서", "터파기"), sheet("단가대비표", "장섬유 부직포")), { kind: "outside", reason: "내역이 아닌 시트에만 있음: 단가대비표" });
+  assert.deepEqual(await check(sheet("단가대비표", "부직포"), sheet("토목 내역서", "부 직 포")), { kind: "suspect", reason: "읽지 않은 시트에 있음: 토목 내역서" });
 });
 
 test("건수 급감: 실제 기록에서 정상이던 두 달은 조용하고, 11월 급감과 목록 누락은 알린다", () => {
