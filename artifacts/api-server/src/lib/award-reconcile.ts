@@ -5,7 +5,7 @@
 import { awardNoticeNumber, BELOW_MIN_BUDGET, buildDateRange, extractDateKey, fetchAwardsForDate, selectCandidates, type WorkSource } from "./daily-scan";
 import { kstToday, shiftKstDate } from "./kr-holidays";
 import { logger } from "./logger";
-import { describeDay, loadStates, recordOutcome, settleDays, type DaySettlement } from "./notice-outcomes";
+import { describeDay, loadStates, logReviewList, recordOutcome, settleDays, type DaySettlement } from "./notice-outcomes";
 import { addPendingNotices } from "./pending-store";
 import type { AppSettingsView } from "./settings";
 
@@ -99,5 +99,6 @@ export async function reconcileRecentAwards(
 export async function logSettlement(): Promise<void> {
   for (const { adminUserId, source, rows } of lastLists.values()) {
     logger.info({ adminUserId, source, days: (await settle(adminUserId, rows)).map((day) => describeDay(source, day)) }, "낙찰 공고 결론별 합계");
+    await logReviewList(adminUserId, rows.map((row) => row.key));
   }
 }

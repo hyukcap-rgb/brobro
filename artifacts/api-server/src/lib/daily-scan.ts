@@ -1135,6 +1135,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             for (const searchablePath of searchRoots) {
               if (path.extname(searchablePath).toLowerCase() === ".zip") continue;
               if ((await stat(searchablePath)).isDirectory()) continue;
+              evidence.files.push(path.basename(searchablePath).slice(0, 60));
               let segments;
               try {
                 segments = await extractSegments(searchablePath);

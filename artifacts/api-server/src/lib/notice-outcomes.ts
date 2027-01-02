@@ -23,6 +23,8 @@ export interface Evidence {
   /** 설정(금액, 공종)에 걸려 첨부를 보지 않은 이유. */
   filtered: string | null;
   attachments: number;
+  /** 본 파일 이름(ZIP 안의 것 포함). 내역서가 없다고 할 때 무엇이 있었는지 적는다. */
+  files: string[];
   /** 결과에 들어갔는가(수량 확인 필요 포함). */
   found: boolean;
   /** 내역서를 하나라도 제대로 읽었는가. */
@@ -36,8 +38,9 @@ export interface Evidence {
   /** 시방서·도면 등에 이름만 나왔는가. */
   mentioned: boolean;
 }
-export const newEvidence = (): Evidence => ({ filtered: null, attachments: 0, found: false, boqRead: false, unread: [], otherUnread: [], excluded: [], suspects: [], mentioned: false });
+export const newEvidence = (): Evidence => ({ filtered: null, attachments: 0, files: [], found: false, boqRead: false, unread: [], otherUnread: [], excluded: [], suspects: [], mentioned: false });
 
+const FILES_PREFIX = "첨부 파일: ";
 const join = (reasons: string[]) => [...new Set(reasons)].join(", ").slice(0, 500);
 
 export function decideOutcome(e: Evidence): { outcome: Outcome; reason: string } {
@@ -49,7 +52,8 @@ export function decideOutcome(e: Evidence): { outcome: Outcome; reason: string }
   if (e.excluded.length > 0) return { outcome: "excluded", reason: join(e.excluded) };
   if (e.boqRead) return { outcome: "none", reason: e.mentioned ? "시방서·도면 등에 이름만 나옴" : "" };
   if (e.otherUnread.length > 0) return { outcome: "unread", reason: join(e.otherUnread) };
-  return { outcome: "no_boq", reason: e.mentioned ? "시방서·도면 등에 이름만 나옴" : "" };
+  const more = e.files.length > 6 ? ` 외 ${e.files.length - 6}개` : "";
+  return { outcome: "no_boq", reason: `${e.mentioned ? "시방서·도면 등에 이름만 나옴. " : ""}${FILES_PREFIX}${e.files.slice(0, 6).join(", ")}${more}`.slice(0, 500) };
 }
 
 let ready: Promise<unknown> | null = null;
@@ -130,6 +134,25 @@ export async function loadStates(adminUserId: number, keys: string[]): Promise<{
     [adminUserId, keys],
   );
   return { outcomes: new Map(done.rows.map((row) => [row.key, row.outcome])), waiting: new Map(left.rows.map((row) => [row.key, row.gaveUp])) };
+}
+
+/** 2027-01-02에 파일 이름 없이 적은 "내역서 없음" 결론을 지워 다시 보게 한다. 남은 것이 없으면 아무 일도 하지 않는다. */
+export async function dropUnnamedNoBoq(adminUserId: number): Promise<void> {
+  await ensureOutcomeTable();
+  await pool.query("DELETE FROM notice_outcomes WHERE admin_user_id = $1 AND outcome = 'no_boq' AND position($2 in reason) = 0", [adminUserId, FILES_PREFIX]);
+}
+
+/** 사람이 봐야 하는 공고와 뺀 이유를 로그에 남긴다. 판정이 맞는지 나중에 확인하는 데 쓴다. */
+export async function logReviewList(adminUserId: number, keys: string[]): Promise<void> {
+  const { rows } = await pool.query<{ key: string; name: string; outcome: Outcome; reason: string }>(
+    `SELECT key, left(COALESCE(notice_name, ''), 60) AS name, outcome, left(reason, 300) AS reason FROM notice_outcomes
+      WHERE admin_user_id = $1 AND key = ANY($2) AND (outcome IN ('check', 'unread', 'no_boq', 'no_attachment', 'excluded') OR (outcome = 'found' AND reason <> ''))
+      ORDER BY outcome, key`,
+    [adminUserId, keys],
+  );
+  for (let i = 0; i < rows.length; i += 20) {
+    logger.info({ adminUserId, notices: rows.slice(i, i + 20).map((row) => `${row.outcome}|${row.key}|${row.name}|${row.reason}`) }, "결론 목록: 직접 볼 공고와 뺀 공고");
+  }
 }
 
 export interface DaySettlement {

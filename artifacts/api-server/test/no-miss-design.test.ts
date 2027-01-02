@@ -77,6 +77,7 @@ const decide = (over: Partial<Evidence>) => decideOutcome({ ...newEvidence(), at
 test("2. 내역서를 실제로 읽었을 때만 '부직포 없음'이다", () => {
   assert.equal(decide({ boqRead: true }), "none");
   assert.equal(decide({}), "no_boq");
+  assert.match(decideOutcome({ ...newEvidence(), attachments: 1, files: ["공고문.hwp", "설계도.pdf"] }).reason, /공고문\.hwp, 설계도\.pdf/);
   assert.equal(decide({ attachments: 0 }), "no_attachment");
   assert.equal(decide({ otherUnread: ["설계서.pdf"] }), "unread");
   assert.equal(decide({ boqRead: true, otherUnread: ["도면.pdf"] }), "none");

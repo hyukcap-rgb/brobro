@@ -20,7 +20,7 @@ import {
 import { logSettlement, reconcileRecentAwards } from "./award-reconcile";
 import { splitAutoScan } from "./auto-scan";
 import { BELOW_MIN_BUDGET } from "./daily-scan";
-import { recordOutcome, requeueNoAttachment } from "./notice-outcomes";
+import { dropUnnamedNoBoq, recordOutcome, requeueNoAttachment } from "./notice-outcomes";
 import { kstToday, shiftKstDate } from "./kr-holidays";
 import { logger } from "./logger";
 import { lookupUrls } from "./notice-bulk";
@@ -155,6 +155,7 @@ async function dailyUpkeep(dailyScanDone: boolean): Promise<void> {
   const admins = await db.select({ id: adminUsersTable.id, username: adminUsersTable.username }).from(adminUsersTable).orderBy(adminUsersTable.id);
   for (const admin of splitAutoScan(admins).on) {
     const settings = await getAppSettings(admin.id);
+    await dropUnnamedNoBoq(admin.id);
     await reconcileRecentAwards(admin.id, settings, resolveWorkSources(settings.workCategories), false);
     await requeueNoAttachment(admin.id);
   }
@@ -163,6 +164,7 @@ async function dailyUpkeep(dailyScanDone: boolean): Promise<void> {
 
 let pausedUntil = 0;
 let didWork = false;
+let settlementLogged = false;
 /** 한 번 깨어나 할 수 있는 만큼 한다. */
 export async function runPendingOnce(): Promise<void> {
   if (Date.now() < pausedUntil) return;
@@ -182,7 +184,8 @@ export async function runPendingOnce(): Promise<void> {
     const mayCall = await backlogAllowance();
     const batch = await nextPendingBatch("notice", SOURCES.filter((source) => lookupUrls(source).every(mayCall)), BATCH);
     if (!batch) {
-      if (didWork) await logSettlement();
+      if (didWork || !settlementLogged) await logSettlement();
+      settlementLogged = true;
       didWork = false;
       return;
     }
