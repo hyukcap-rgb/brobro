@@ -51,6 +51,15 @@ test("이중 확인: 정상으로 빠지는 것은 올리지 않는다", () => {
   assert.equal(check(["A1=철근 | B1=5 | C1=ton"]).kind, "none");
 });
 
+test("이중 확인: 수량산출서의 수량을 일위대가로 잘못 봐도 드러난다(안평터널 4,959㎡)", () => {
+  const line = "A28=1.3.3 | B28=장섬유부직포 설치 | C28=2겹,야간(4시간차단) | D28=㎡ | E28=4959.940999999999 | F28=4959.940999999999";
+  const reason = "일위대가(호표 번호 확인 못 함)";
+  const at = (name: string) => check([line], { fileName: name, attachmentName: name, excludedReason: reason });
+  assert.equal(at("2-3. 수량산출서(호남선 백양사-안평간 안평터널(하) 궤도구조개량 기타공사)_총체(일상감사 완료).xlsb").kind, "suspect");
+  assert.equal(at("내역서(총괄).xlsx").kind, "mention");
+  assert.equal(at("수량산출 및 일위대가.xlsx").kind, "mention");
+});
+
 test("이중 확인: 글자 추출이 시트를 통째로 빠뜨려도 파일 안의 글자로 알아챈다", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "cross-"));
   const xlsx = await writeXlsx([{ name: "내역서", headers: ["품명", "수량"], widths: [10, 10], rows: [["부직포설치", 5000]] }], "cross_test");

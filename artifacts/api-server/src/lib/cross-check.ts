@@ -31,6 +31,12 @@ const NOT_BOQ_NAME = /시방|양식|서식|안내|유의|작성\s*(?:요령|방�
 const SPREADSHEET = new Set([".xls", ".xlsx", ".xlsm", ".xlsb", ".cell"]);
 /** 칸을 어떻게 읽었는지와 상관없이 맞는 제외 이유(시트 종류·숨김·관급). 나머지 이유는 믿지 않고 다시 본다. */
 const TRUSTED_REASON = /^(?:관급자재|숨김|일위대가|단가표|내역서에서 쓰지 않는 호표)/;
+/**
+ * 수량산출서 안의 시트를 "일위대가"로 본 것은 믿지 않는다. 그 파일에 있는 것은 단가가 아니라 그 공사의 수량이다
+ * (2027-01-02 운영 기록에서 확인: 안평터널 수량산출서의 "장섬유부직포 설치 ㎡ 4,959"가 이 이유로 조용히 빠졌다).
+ */
+const QUANTITY_FILE = /(?:수\s*량|물\s*량)\s*(?:산\s*출|집\s*계|총\s*괄|조\s*서)/;
+const PRICE_FILE = /일\s*위|단\s*가|호\s*표/;
 const AREA_UNIT = /^(?:㎡|m²|m2|M2|제곱미터)$/;
 const OTHER_UNIT = /^(?:㎥|m³|m3|M3|m|M|kg|KG|Kg|ton|TON|Ton|톤|t|EA|Ea|ea|개|매|장|본|롤|roll|ROLL|식|포|조|개소)$/;
 const NUMBER = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$|^\d+(?:\.\d+)?$/;
@@ -75,7 +81,9 @@ export function crossCheckText(input: Omit<CrossCheckInput, "filePath"> & { file
   const isBoqLike =
     names.some((name) => BOQ_NAME.test(name) && !NOT_BOQ_NAME.test(name)) || SPREADSHEET.has(path.extname(fileName).toLowerCase());
   if (!isBoqLike) return { kind: "mention", reason: "내역서가 아닌 문서에만 언급" };
-  if (excludedReason && TRUSTED_REASON.test(excludedReason)) return { kind: "mention", reason: excludedReason };
+  const misreadSheet =
+    /^일위대가\(/.test(excludedReason ?? "") && names.some((name) => QUANTITY_FILE.test(name)) && !names.some((name) => PRICE_FILE.test(name));
+  if (excludedReason && TRUSTED_REASON.test(excludedReason) && !misreadSheet) return { kind: "mention", reason: excludedReason };
   const quantities = [...new Set(lines)].filter((line) => !CONSUMER_GOODS.test(squeeze(line))).flatMap((line) => {
     const found = quantityInLine(line);
     return found ? [{ line, ...found }] : [];
