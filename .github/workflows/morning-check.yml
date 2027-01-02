@@ -1,6 +1,6 @@
 # 서버 밖에서 아침 검색이 끝났는지 본다(docs/missed-notice-design.md의 5번). 서버가 꺼지면 스스로 알릴 수 없기 때문이다.
 # 이 작업이 실패하면 GitHub가 메일로 알린다. 한국 시각 09:20, 13:20, 18:20에 돈다.
-name: morning-check
+name: alarm-test (시험, 실제 문제 아님)
 on:
   schedule:
     - cron: "20 0,4,9 * * *"
@@ -16,8 +16,8 @@ jobs:
       - name: 아침 검색과 결과 메일이 끝났는지 확인
         run: |
           # 배포로 잠깐 내려간 것은 넘어가도록 3분 간격으로 네 번까지 본다.
-          for try in 1 2 3 4; do
-            code=$(curl -sSL -m 30 -o body.json -w '%{http_code}' https://brog2b.com/api/healthz/morning || true)
+          for try in 4; do
+            code=$(curl -sSL -m 30 -o body.json -w '%{http_code}' https://brog2b.com/api/healthz/alarm-test || true)
             echo "$try: $code $(head -c 200 body.json 2>/dev/null)"
             if [ "$code" = 200 ] && grep -q '"ok":true' body.json; then exit 0; fi
             [ "$try" = 4 ] || sleep 180
