@@ -24,7 +24,7 @@ const GROUPS: { title: string; kinds: ListedNotice["kind"][] }[] = [
 /** 메일 본문: 날마다 받은 건수와 결론 합계, 그 아래 직접 볼 공고와 뺀 공고. */
 export function buildOutcomeSection(days: string[], rows: ListedNotice[]): string {
   const line = (row: ListedNotice) =>
-    escapeHtml([row.name, row.agency, won(row.amount), row.reason.slice(0, 160)].filter(Boolean).join(" · "));
+    escapeHtml([`${row.name} (${row.key})`, row.agency, won(row.amount), row.reason.slice(0, 160)].filter(Boolean).join(" · "));
   const section = (title: string, list: ListedNotice[]) =>
     list.length === 0
       ? ""

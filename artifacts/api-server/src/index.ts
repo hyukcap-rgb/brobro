@@ -12,7 +12,6 @@ import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
 import { startPendingLookups } from "./lib/pending-lookups";
 import { startNarafileWatch } from "./lib/narafile-watch";
-import { probeSpecSources } from "./lib/spec-source-probe";
 import { startMissedReport } from "./lib/missed-report";
 import { logRunViews } from "./lib/scan-run-view";
 
@@ -134,7 +133,6 @@ ensureSchema()
   .then(() => startPendingLookups())
   .then(() => startScanWatch())
   .then(() => startNarafileWatch())
-  .then(() => void probeSpecSources().catch((error) => logger.warn({ err: error }, "내역서 받을 곳 조사 실패(무시)")))
   .then(() => void logRunViews().catch((error) => logger.warn({ err: error }, "실행 기록 표시 확인 실패(무시)")))
   .then(() => void logAutoScanScope().catch((error) => logger.warn({ err: error }, "계정별 검색 범위 확인 실패(무시)")))
   .then(() => startMissedReport())
