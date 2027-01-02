@@ -1,7 +1,7 @@
 // 회귀 테스트: 재발 방지 장치(0건 메일·이중 확인·건수 급감 알림)와 놓친 공고 모음(2026-12-30).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -88,6 +88,21 @@ test("이중 확인: 읽지 않은 시트에만 있으면 시트 이름을 적�
   };
   assert.deepEqual(await check(sheet("공내역서", "터파기"), sheet("단가대비표", "장섬유 부직포")), { kind: "outside", reason: "내역이 아닌 시트에만 있음: 단가대비표" });
   assert.deepEqual(await check(sheet("단가대비표", "부직포"), sheet("토목 내역서", "부 직 포")), { kind: "suspect", reason: "읽지 않은 시트에 있음: 토목 내역서" });
+});
+
+test("이중 확인: 칸에 없이 남은 글자는 넘기고, 어느 시트인지 못 읽으면 빼지 않고 올린다", async () => {
+  const input = { attachmentName: "내역서.xlsx", segments: [{ text: "터파기" }], keywords: KEYWORDS, settled: false, excludedReason: null };
+  const leftover = await writeXlsx([{ name: "내역서", headers: ["품명", "수량"], widths: [20, 10], rows: [["터파기", 5000]] }], "leftover");
+  const broken = `${leftover}.xls`;
+  try {
+    execFileSync("python3", ["-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1],'a').writestr('xl/externalLinks/externalLink1.xml','<a>부직포</a>')", leftover]);
+    assert.equal((await crossCheckFile({ ...input, filePath: leftover })).kind, "none");
+    await writeFile(broken, "깨진 파일 부직포");
+    assert.deepEqual(await crossCheckFile({ ...input, filePath: broken }), { kind: "suspect", reason: "파일 안에 글자가 있는데 어느 시트인지 읽지 못함" });
+  } finally {
+    await rm(leftover, { force: true });
+    await rm(broken, { force: true });
+  }
 });
 
 test("건수 급감: 실제 기록에서 정상이던 두 달은 조용하고, 11월 급감과 목록 누락은 알린다", () => {

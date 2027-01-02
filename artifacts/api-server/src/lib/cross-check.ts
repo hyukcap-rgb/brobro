@@ -144,8 +144,10 @@ export async function crossCheckFile(input: CrossCheckInput): Promise<CrossCheck
   if (!SPREADSHEET.has(ext)) return NONE;
   if (!(await rawFileHasKeyword(input.filePath, input.keywords))) return NONE;
   const sheets = await sheetsWithKeyword(input.filePath, input.keywords).catch(() => null);
-  // 어느 시트인지 못 가렸으면(다른 형식, 메모 등) 모른다고 적는다.
-  if (!sheets || sheets.length === 0) return { kind: "outside", reason: "읽은 시트에는 없고 파일 안에 글자만 있음(숨김 시트·단가표일 수 있음)" };
+  // 어느 시트인지 못 가렸으면 빼지 않고 직접 보라고 올린다.
+  if (!sheets) return { kind: "suspect", reason: "파일 안에 글자가 있는데 어느 시트인지 읽지 못함" };
+  // 시트를 다 읽었는데 어느 칸에도 없으면, 다른 내역서를 고쳐 쓰며 남은 이름 정의·외부 연결·지운 글자다.
+  if (sheets.length === 0) return { kind: "none", reason: "어느 시트의 칸에도 없음(이름 정의·다른 파일 연결에 남은 글자)" };
   // 이름이 내역서인 보이는 시트를 통째로 안 읽었다면 읽기가 틀렸을 수 있다.
   const missed = sheets.filter((sheet) => !sheet.hidden && BOQ_SHEET.test(sheet.name) && !PRICE_SHEET.test(sheet.name));
   if (missed.length > 0) return { kind: "suspect", reason: `읽지 않은 시트에 있음: ${missed.map((sheet) => sheet.name).slice(0, 3).join(", ")}` };
@@ -160,9 +162,29 @@ const unzipEntry = (filePath: string, entry: string): Promise<string> =>
     execFile("unzip", ["-p", filePath, entry], { maxBuffer: 150 * 1024 * 1024, timeout: 60_000, encoding: "utf8" }, (error, stdout) => (error ? reject(error) : resolve(stdout.replace(/<(\/?)[A-Za-z]\w*:(?=[A-Za-z])/g, "<$1")))),
   );
 
-/** 엑셀(xlsx·xlsm)에서 키워드가 들어 있는 시트 이름. 다른 형식이면 null. */
-export async function sheetsWithKeyword(filePath: string, keywords: readonly string[]): Promise<{ name: string; hidden: boolean }[] | null> {
-  if (![".xlsx", ".xlsm"].includes(path.extname(filePath).toLowerCase())) return null;
+type SheetHit = { name: string; hidden: boolean };
+
+/** 엑셀에서 키워드가 든 칸이 있는 시트. 빈 목록이면 어느 칸에도 없는 것이고, 못 읽었으면 null. */
+export async function sheetsWithKeyword(filePath: string, keywords: readonly string[]): Promise<SheetHit[] | null> {
+  // 이름은 .xls인데 속은 xlsx인 파일(반대도)이 있어 확장자로 가르지 않는다.
+  for (const read of [zipSheets, scriptSheets("extract-xls-rows.py"), scriptSheets("extract-xlsb-rows.py")]) {
+    const sheets = await read(filePath, keywords).catch(() => null);
+    if (sheets) return sheets;
+  }
+  return null;
+}
+
+const scriptSheets = (script: string) => async (filePath: string, keywords: readonly string[]): Promise<SheetHit[]> => {
+  const stdout = await new Promise<string>((resolve, reject) =>
+    execFile("python3", [path.resolve(import.meta.dirname, "..", "scripts", script), filePath], { maxBuffer: 128 * 1024 * 1024, timeout: 60_000, killSignal: "SIGKILL", encoding: "utf8" }, (error, out) => (error ? reject(error) : resolve(out))),
+  );
+  const sheets = JSON.parse(stdout) as { name: string; hidden: boolean; rows: { cells: [number, string][] }[] }[];
+  return sheets
+    .filter((sheet) => sheet.rows.some((row) => row.cells.some(([, text]) => keywords.some((keyword) => squeeze(text).includes(squeeze(keyword))))))
+    .map(({ name, hidden }) => ({ name, hidden }));
+};
+
+async function zipSheets(filePath: string, keywords: readonly string[]): Promise<SheetHit[]> {
   const attribute = (tag: string, name: string) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1] ?? "";
   const plain = (xml: string) => squeeze(xml.replace(/<rPh[\s\S]*?<\/rPh>/g, "").replace(/<[^>]+>/g, ""));
   const has = (text: string) => keywords.some((keyword) => text.includes(squeeze(keyword)));
@@ -174,11 +196,13 @@ export async function sheetsWithKeyword(filePath: string, keywords: readonly str
   shared.split(/<si\b[^>]*>/).slice(1).forEach((item, index) => {
     if (has(plain(item))) wanted.add(String(index));
   });
-  const found: { name: string; hidden: boolean }[] = [];
+  const found: SheetHit[] = [];
+  let read = 0;
   for (const [tag] of (await unzipEntry(filePath, "xl/workbook.xml")).matchAll(/<sheet\b[^>]*>/g)) {
     const target = targets.get(attribute(tag, "r:id"));
     if (!target) continue;
     const xml = await unzipEntry(filePath, `xl/${target}`);
+    read += 1;
     let hit = false;
     for (const [, open, body] of xml.matchAll(/<c\b([^>]*[^/])>([\s\S]*?)<\/c>/g)) {
       const value = /<v>([^<]*)<\/v>/.exec(body!)?.[1] ?? "";
@@ -187,5 +211,6 @@ export async function sheetsWithKeyword(filePath: string, keywords: readonly str
     }
     if (hit) found.push({ name: attribute(tag, "name").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"), hidden: /\bstate="(?:hidden|veryHidden)"/.test(tag) });
   }
+  if (read === 0) throw new Error("시트를 하나도 못 읽음");
   return found;
 }

@@ -140,7 +140,7 @@ export async function loadStates(adminUserId: number, keys: string[]): Promise<{
 export async function redecideUnnamedSheets(adminUserId: number): Promise<void> {
   await ensureOutcomeTable();
   await ensureOneOffTable();
-  const step = `sheet-names#${adminUserId}`;
+  const step = `sheet-names-2#${adminUserId}`;
   const { rowCount } = await pool.query("INSERT INTO one_off_job_steps (job, step) VALUES ('notice-outcomes', $1) ON CONFLICT DO NOTHING", [step]);
   if (rowCount) await pool.query("DELETE FROM notice_outcomes WHERE admin_user_id = $1 AND outcome = 'excluded' AND reason LIKE '%파일 안에 글자만 있음%'", [adminUserId]);
 }
