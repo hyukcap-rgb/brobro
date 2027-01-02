@@ -84,6 +84,7 @@ test("2. 내역서를 실제로 읽었을 때만 '부직포 없음'이다", () =
   assert.equal(decide({ boqRead: true, unread: ["내역서2.xlsx"] }), "unread");
   assert.equal(decide({ boqRead: true, suspects: ["내역서.xlsx"], excluded: ["관급자재"] }), "check");
   assert.equal(decide({ boqRead: true, excluded: ["관급자재"] }), "excluded");
+  assert.equal(decide({ boqRead: true, excluded: ["일위대가(호표 번호 확인 못 함)", "총 28㎡로 1,000㎡ 이하"] }), "check", "모르는 것은 빼지 않는다");
   assert.equal(decide({ excluded: ["관급자재"], unread: ["내역서2.xlsx"] }), "unread");
   assert.equal(decide({ attachments: 0, filtered: "설정한 공종이 아님" }), "excluded");
   assert.deepEqual(decideOutcome({ ...newEvidence(), attachments: 2, found: true, unread: ["b.zip"] }), { outcome: "found", reason: "다른 파일을 못 읽음: b.zip" });

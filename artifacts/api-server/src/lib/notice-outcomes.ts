@@ -48,6 +48,9 @@ export function decideOutcome(e: Evidence): { outcome: Outcome; reason: string }
   if (e.filtered) return { outcome: "excluded", reason: e.filtered };
   if (e.attachments === 0) return { outcome: "no_attachment", reason: "나라장터 공고에 첨부 파일이 없음" };
   if (e.suspects.length > 0) return { outcome: "check", reason: join(e.suspects) };
+  // "확인 못 함"은 뺄 이유가 아니라 모른다는 뜻이다. 조용히 빼지 않고 직접 보라고 올린다.
+  const unsure = e.excluded.filter((reason) => reason.includes("확인 못 함"));
+  if (unsure.length > 0) return { outcome: "check", reason: join(unsure) };
   if (e.unread.length > 0) return { outcome: "unread", reason: join(e.unread) };
   if (e.excluded.length > 0) return { outcome: "excluded", reason: join(e.excluded) };
   if (e.boqRead) return { outcome: "none", reason: e.mentioned ? "시방서·도면 등에 이름만 나옴" : "" };
@@ -136,12 +139,13 @@ export async function loadStates(adminUserId: number, keys: string[]): Promise<{
   return { outcomes: new Map(done.rows.map((row) => [row.key, row.outcome])), waiting: new Map(left.rows.map((row) => [row.key, row.gaveUp])) };
 }
 
-/** 한 번만: 파일 안에 글자만 있다고 적은 결론을 지워, 어느 시트에 있는지 적히도록 다시 보게 한다(2027-01-02). */
+/** 한 번만(2027-01-02): 파일 안에 글자만 있다고 적은 결론은 시트 이름이 적히도록 다시 보게 하고, "확인 못 함"으로 뺀 것은 직접 볼 공고로 옮긴다. */
 export async function redecideUnnamedSheets(adminUserId: number): Promise<void> {
   await ensureOutcomeTable();
   await ensureOneOffTable();
   const step = `sheet-names-2#${adminUserId}`;
   const { rowCount } = await pool.query("INSERT INTO one_off_job_steps (job, step) VALUES ('notice-outcomes', $1) ON CONFLICT DO NOTHING", [step]);
+  await pool.query("UPDATE notice_outcomes SET outcome = 'check' WHERE admin_user_id = $1 AND outcome = 'excluded' AND reason LIKE '%확인 못 함%'", [adminUserId]);
   if (rowCount) await pool.query("DELETE FROM notice_outcomes WHERE admin_user_id = $1 AND outcome = 'excluded' AND reason LIKE '%파일 안에 글자만 있음%'", [adminUserId]);
 }
 
