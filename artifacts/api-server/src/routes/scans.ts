@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { GetScanParams, ListScansQueryParams, TriggerScanBody } from "@workspace/api-zod";
-import { deleteAllScanData, deleteFailedScanRuns, getScanRun, listScanRuns } from "../lib/matches-store";
+import { deleteAllScanData, deleteFailedScanRuns, getScanRun, lateFoundMatches, listScanRuns } from "../lib/matches-store";
 import {
   cancelScanRun,
   createPendingScanRun,
@@ -31,8 +31,10 @@ router.get("/scans", async (req, res) => {
   const limit = params.success ? params.data.limit : undefined;
   const offset = params.success ? params.data.offset : undefined;
   const { scans, total } = await listScanRuns(req.session.userId!, limit, offset);
-  const [recheck, pending] = await Promise.all([recheckRunIds(scans.map((run) => run.id)), pendingSummary(req.session.userId!)]);
-  res.json({ scans: scans.map((run) => serializeRun(run, recheck.has(run.id))), total, pending });
+  const ids = scans.map((run) => run.id);
+  const [recheck, pending, late] = await Promise.all([recheckRunIds(ids), pendingSummary(req.session.userId!), lateFoundMatches(req.session.userId!, ids)]);
+  const lateFound = new Map(late.map((row) => [row.runId, row.notices]));
+  res.json({ scans: scans.map((run) => ({ ...serializeRun(run, recheck.has(run.id)), lateFound: lateFound.get(run.id) ?? 0 })), total, pending });
 });
 
 // 요구사항(2026-09-10 사용자 요청: "우선 지금 test로 되어있는 결과값들은 모두

@@ -3,8 +3,8 @@ import path from "node:path";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { Response } from "express";
-import { and, count, desc, eq, inArray, isNotNull } from "drizzle-orm";
-import { db, awardedMatchesTable, dailyScanRunsTable, type AwardedMatch, type DailyScanRun } from "@workspace/db";
+import { and, count, desc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { db, pool, awardedMatchesTable, dailyScanRunsTable, type AwardedMatch, type DailyScanRun } from "@workspace/db";
 import { command } from "./bid-processing";
 import { qualifyBoqRow } from "./need-qualifier";
 
@@ -17,6 +17,28 @@ import { qualifyBoqRow } from "./need-qualifier";
 // 기록들에서 나온 매칭만 골라 반환한다. 생략하면(undefined) 기존과 동일하게
 // 계정의 전체 누적 매칭을 반환한다 — 화면의 "엑셀 다운로드"가 필터 없을 때
 // 지금까지와 똑같이 전체를 받도록 하기 위함.
+/**
+ * 2027-01-02 사용자 지적: 12/22에 낙찰된 칠평천 공사를 나중에 찾았는데, 그 날짜를 골라 받은 엑셀에는 없었다.
+ * 나중에 찾은 결과도 낙찰일이 대상일에 든 매일 자동 검색(그 날짜를 처음 본 실행)에 함께 보인다.
+ */
+export async function lateFoundMatches(adminUserId: number, runIds: number[]): Promise<{ runId: number; matchIds: number[]; notices: number }[]> {
+  if (runIds.length === 0) return [];
+  const { rows } = await pool.query<{ runId: number; matchIds: number[]; notices: number }>(
+    `SELECT home.id AS "runId", array_agg(m.id) AS "matchIds", count(DISTINCT m.notice_number)::int AS notices
+       FROM awarded_matches m
+       JOIN LATERAL (
+         SELECT r.id FROM daily_scan_runs r
+          WHERE r.admin_user_id = m.admin_user_id AND r.trigger_type = 'schedule' AND r.status <> 'failed'
+            AND r.target_dates ? left(m.award_date, 10)
+          ORDER BY r.started_at LIMIT 1
+       ) home ON true
+      WHERE m.admin_user_id = $1 AND home.id = ANY($2::int[]) AND m.scan_run_id IS DISTINCT FROM home.id
+      GROUP BY home.id`,
+    [adminUserId, runIds],
+  );
+  return rows;
+}
+
 export async function listAwardedMatches(
   adminUserId: number,
   limit = 500,
@@ -24,7 +46,8 @@ export async function listAwardedMatches(
 ): Promise<AwardedMatch[]> {
   const conditions = [eq(awardedMatchesTable.adminUserId, adminUserId)];
   if (scanRunIds && scanRunIds.length > 0) {
-    conditions.push(inArray(awardedMatchesTable.scanRunId, scanRunIds));
+    const late = (await lateFoundMatches(adminUserId, scanRunIds)).flatMap((row) => row.matchIds);
+    conditions.push(or(inArray(awardedMatchesTable.scanRunId, scanRunIds), late.length > 0 ? inArray(awardedMatchesTable.id, late) : undefined)!);
   }
   return db
     .select()

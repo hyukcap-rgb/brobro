@@ -495,6 +495,8 @@ export interface ScanRun {
   finishedAt?: string | null;
   /** 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수. */
   waitingCount?: number;
+  /** 이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수. */
+  lateFound?: number;
   /** 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가. */
   recheck?: boolean;
 }
@@ -515,6 +517,10 @@ export interface ScanRunListResponse {
 
 export type ListMatchesParams = {
 limit?: number;
+/**
+ * 쉼표로 구분한 scanRunId 목록. 그 실행이 찾은 결과와, 그 실행의 대상일에 낙찰됐지만 나중에 찾은 결과를 함께 내려준다.
+ */
+scanRunIds?: string;
 };
 
 export type ExportMatchesXlsxParams = {

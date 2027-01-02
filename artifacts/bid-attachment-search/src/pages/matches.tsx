@@ -300,9 +300,15 @@ export default function Matches() {
   const [selectedScanRunIds, setSelectedScanRunIds] = useState<Set<number>>(() => new Set());
   const selectedScans = scans.filter((scan) => selectedScanRunIds.has(scan.id));
   const todayKey = getKstTodayKey();
+  // 고른 실행의 결과는 서버에서 따로 받는다: 위 목록은 최근 500건뿐이고, 그 날짜에 낙찰됐지만 나중에 찾은 공고는
+  // 다른 실행(다시 보기)에서 나왔기 때문이다.
+  const selectedParams = { scanRunIds: [...selectedScanRunIds].sort((a, b) => a - b).join(",") };
+  const selectedMatchesQuery = useListMatches(selectedParams, {
+    query: { queryKey: getListMatchesQueryKey(selectedParams), enabled: selectedScanRunIds.size > 0, placeholderData: keepPreviousData },
+  });
   const visibleMatches =
     selectedScanRunIds.size > 0
-      ? matches.filter((match) => match.scanRunId != null && selectedScanRunIds.has(match.scanRunId))
+      ? (selectedMatchesQuery.data?.matches ?? [])
       : matches.filter((match) => getKstDateKeyFromIso(match.createdAt) === todayKey);
   const matchesCardRef = useRef<HTMLDivElement>(null);
   const handleSelectScanRun = (scanId: number) => {
@@ -570,6 +576,7 @@ export default function Matches() {
     } finally {
       setRefreshingContactId(null);
       void matchesQuery.refetch();
+      if (selectedScanRunIds.size > 0) void selectedMatchesQuery.refetch();
     }
   };
 
@@ -664,7 +671,7 @@ export default function Matches() {
               <AlertCircle className="h-4 w-4" /> {downloadError}
             </div>
           ) : null}
-          {matchesQuery.isLoading ? (
+          {matchesQuery.isLoading || (selectedScans.length > 0 && selectedMatchesQuery.isLoading) ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground py-8 justify-center">
               <Loader2 className="h-4 w-4 animate-spin" /> 불러오는 중...
             </div>
@@ -1259,7 +1266,7 @@ export default function Matches() {
                         요청: "여러개 선택해서 다운로드") — 여러 행을 동시에
                         선택할 수 있는 다중 선택 토글. 선택된 행은 굵게 +
                         체크표시로 표시한다. */}
-                        {scan.matchesFound > 0 ? (
+                        {scan.matchesFound > 0 || scan.lateFound ? (
                           <button
                             type="button"
                             onClick={() => handleSelectScanRun(scan.id)}
@@ -1272,6 +1279,7 @@ export default function Matches() {
                           >
                             {isSelected ? <Check className="h-3 w-3" /> : <ListFilter className="h-3 w-3" />}
                             {scan.matchesFound}
+                            {scan.lateFound ? <span className="whitespace-nowrap">+ 나중에 찾음 {scan.lateFound}</span> : null}
                           </button>
                         ) : (
                           scan.matchesFound

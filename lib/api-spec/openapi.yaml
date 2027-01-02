@@ -109,6 +109,12 @@ paths:
           required: false
           schema:
             type: number
+        - name: scanRunIds
+          in: query
+          required: false
+          description: "쉼표로 구분한 scanRunId 목록. 그 실행이 찾은 결과와, 그 실행의 대상일에 낙찰됐지만 나중에 찾은 결과를 함께 내려준다."
+          schema:
+            type: string
       responses:
         "200":
           description: Matches
@@ -1014,6 +1020,9 @@ components:
         waitingCount:
           type: number
           description: 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.
+        lateFound:
+          type: number
+          description: "이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수."
         recheck:
           type: boolean
           description: 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.

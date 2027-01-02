@@ -29,10 +29,20 @@ function serializeMatch(match: Awaited<ReturnType<typeof listAwardedMatches>>[nu
   };
 }
 
+// 누적 엑셀은 지난 결과 전체다. 예전 상한 5,000행은 누적이 4,533행이 된 2027-01-02에 없앴다(넘으면 오래된 것부터 말없이 빠진다).
+const EXPORT_LIMIT = 1_000_000;
+
+const parseRunIds = (text?: string): number[] | undefined =>
+  text
+    ?.split(",")
+    .map((value) => Number(value.trim()))
+    .filter((value) => Number.isInteger(value) && value > 0);
+
 router.get("/matches", async (req, res) => {
   const params = ListMatchesQueryParams.safeParse(req.query);
-  const limit = params.success ? params.data.limit : undefined;
-  const matches = await listAwardedMatches(req.session.userId!, limit);
+  const scanRunIds = params.success ? parseRunIds(params.data.scanRunIds) : undefined;
+  const limit = scanRunIds?.length ? EXPORT_LIMIT : params.success ? params.data.limit : undefined;
+  const matches = await listAwardedMatches(req.session.userId!, limit, scanRunIds);
   res.json({ matches: matches.map(serializeMatch) });
 });
 
@@ -52,21 +62,13 @@ router.delete("/matches/duplicates", async (req, res) => {
 
 // 요구사항(2026-09-10 사용자 요청: "csv 다운로드는 없어도 돼. 헷갈려"): 엑셀
 // 다운로드 하나만 남기고 CSV 다운로드는 제거한다.
-// 누적 엑셀은 지난 결과 전체다. 예전 상한 5,000행은 누적이 4,533행이 된 2027-01-02에 없앴다(넘으면 오래된 것부터 말없이 빠진다).
-const EXPORT_LIMIT = 1_000_000;
-
 // 요구사항(2026-09-23 사용자 요청: "내가 원하는 날짜의 매칭건수를 여러개
 // 선택해서 다운로드 받을 수 있도록 수정해줘"): scanRunIds 쿼리(쉼표로 구분한
 // 실행 기록 id 목록)가 있으면 그 실행들에서 나온 매칭만 담은 엑셀을 내려주고,
 // 없으면(기존 동작 그대로) 계정의 전체 누적 매칭을 내려준다.
 router.get("/matches/export.xlsx", async (req, res) => {
   const params = ExportMatchesXlsxQueryParams.safeParse(req.query);
-  const scanRunIds = params.success && params.data.scanRunIds
-    ? params.data.scanRunIds
-        .split(",")
-        .map((value) => Number(value.trim()))
-        .filter((value) => Number.isInteger(value) && value > 0)
-    : undefined;
+  const scanRunIds = params.success ? parseRunIds(params.data.scanRunIds) : undefined;
   try {
     const matches = await listAwardedMatches(req.session.userId!, EXPORT_LIMIT, scanRunIds);
     const xlsxPath = await buildMatchesXlsx(matches);

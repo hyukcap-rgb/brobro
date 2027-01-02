@@ -114,7 +114,8 @@ export const UpdateSettingsResponse = zod.object({
  * @summary List cumulative keyword-matched awarded notices
  */
 export const ListMatchesQueryParams = zod.object({
-  "limit": zod.coerce.number().optional()
+  "limit": zod.coerce.number().optional(),
+  "scanRunIds": zod.coerce.string().optional().describe('쉼표로 구분한 scanRunId 목록. 그 실행이 찾은 결과와, 그 실행의 대상일에 낙찰됐지만 나중에 찾은 결과를 함께 내려준다.')
 })
 
 export const ListMatchesResponse = zod.object({
@@ -199,6 +200,7 @@ export const ListScansResponse = zod.object({
   "startedAt": zod.string(),
   "finishedAt": zod.string().nullish(),
   "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "lateFound": zod.number().optional().describe('이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수.'),
   "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })),
   "total": zod.number().describe('전체 실행 기록 건수(페이지네이션용, 2026-09-13).'),
@@ -228,6 +230,7 @@ export const GetScanResponse = zod.object({
   "startedAt": zod.string(),
   "finishedAt": zod.string().nullish(),
   "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "lateFound": zod.number().optional().describe('이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수.'),
   "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 
@@ -251,6 +254,7 @@ export const CancelScanResponse = zod.object({
   "startedAt": zod.string(),
   "finishedAt": zod.string().nullish(),
   "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "lateFound": zod.number().optional().describe('이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수.'),
   "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 
@@ -279,6 +283,7 @@ export const TriggerScanResponse = zod.object({
   "startedAt": zod.string(),
   "finishedAt": zod.string().nullish(),
   "waitingCount": zod.number().optional().describe('이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수.'),
+  "lateFound": zod.number().optional().describe('이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수.'),
   "recheck": zod.boolean().optional().describe('서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가.')
 })
 

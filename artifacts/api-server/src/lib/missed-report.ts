@@ -54,6 +54,8 @@ export interface MissedNotice {
   otherQuantities: string[];
   items: string[];
   places: string[];
+  /** 총량을 셀 때 겹쳐 적힌 것을 뺐거나, 사람이 내역서를 확인해야 하는 이유. */
+  notes: string[];
   /** 모음(첫 시트)에서 빼고 "따로 확인" 시트에 넣는 이유. 없으면 놓친 공고다. */
   aside: string | null;
 }
@@ -73,15 +75,37 @@ export function pieceArea(spec: string): number | null {
 const itemOf = (row: MissedRow) => /이 항목: (.*)/.exec(row.surroundingText ?? "")?.[1]?.trim() ?? "";
 const placeOf = (row: MissedRow) => /^\[(?!소요량 판정)([^\]]*행)\]/m.exec(row.surroundingText ?? "")?.[1] ?? "";
 
+const fileOf = (row: MissedRow) => (row.storedPath ?? row.fileName ?? "").replace(/^[^/]*\//, "");
+const PHASE = /\d차/;
+const WHOLE = /총체|총괄|총차|전체/;
+/** 전체분과 1차분 내역서가 함께 있으면 1차분은 전체분에 이미 들어 있다. */
+function dropPhaseFiles(rows: MissedRow[]): MissedRow[] {
+  const isWhole = (row: MissedRow) => WHOLE.test(fileOf(row));
+  const isPhase = (row: MissedRow) => PHASE.test(fileOf(row)) && !isWhole(row);
+  return rows.some(isWhole) ? rows.filter((row) => !isPhase(row)) : rows;
+}
+
+/** 하천 공사 내역서는 같은 부직포를 "설치"(품)와 자재로 두 번 적는 일이 많다. 보양·설치 및 철거·시트는 따로 쓰는 물량이다. */
+function rowKind(row: MissedRow): "설치" | "자재" | "관급" | "그 밖" {
+  const name = squeeze(itemOf(row).split(" / ")[0]!);
+  if (/관급/.test(name)) return "관급";
+  if (/보양|양생|철거|시트|배수판/.test(name)) return "그 밖";
+  return /설치|부설|포설|깔기/.test(name) ? "설치" : "자재";
+}
+
 /** 같은 공고의 행(두 계정에서 똑같이 나온 것은 한 번)을 모아 총량을 내고 놓친 공고인지 정한다. */
 export function summarizeNotice(all: MissedRow[]): MissedNotice {
   // 두 계정이 같은 내역서를 읽었으면 한 계정 것만 센다(이번에 처음 나온 계정을 먼저). 같은 내역서를 엑셀과 PDF로
   // 함께 올린 공고도 있어 품명·규격·수량이 같은 항목은 한 번만 센다.
   const owner = (all.find((row) => !row.knownBefore) ?? all[0]!).adminId;
+  const own = all.filter((row) => row.adminId === owner);
+  const counted = dropPhaseFiles(own);
+  const notes: string[] = [];
+  if (counted.length < own.length) notes.push("전체분과 1차분 내역서가 함께 있어 전체분만 셈");
   const rows = [
-    ...new Map(all.filter((row) => row.adminId === owner).map((row) => [squeeze(`${itemOf(row)}|${row.quantityText ?? ""}`), row])).values(),
+    ...new Map(counted.map((row) => [squeeze(`${itemOf(row)}|${row.quantityText ?? ""}`), row])).values(),
   ];
-  let totalArea = 0;
+  const areas = { 설치: 0, 자재: 0, 관급: 0, "그 밖": 0 };
   const otherQuantities: string[] = [];
   let undecided = false;
   for (const row of rows) {
@@ -92,15 +116,22 @@ export function summarizeNotice(all: MissedRow[]): MissedNotice {
     }
     const area = AREA.exec(quantity);
     if (area) {
-      totalArea += Number(area[1]!.replace(/,/g, ""));
+      areas[rowKind(row)] += Number(area[1]!.replace(/,/g, ""));
       continue;
     }
     const count = Number(/^[\d,.]+/.exec(quantity)?.[0]?.replace(/,/g, "") ?? NaN);
     const piece = /(?:개|EA|매|장|롤|ROLL)$/i.test(quantity) ? pieceArea(itemOf(row)) : null;
-    if (piece && Number.isFinite(count)) totalArea += piece * count;
+    if (piece && Number.isFinite(count)) areas[rowKind(row)] += piece * count;
     else otherQuantities.push(quantity);
   }
-  totalArea = Math.round(totalArea * 100) / 100;
+  const text = (value: number) => `${Math.round(value).toLocaleString("ko-KR")}㎡`;
+  const totalArea = Math.round((areas["그 밖"] + Math.max(areas.설치, areas.자재)) * 100) / 100;
+  if (areas.설치 > 0 && areas.자재 > 0) notes.push(`설치 ${text(areas.설치)}와 자재 ${text(areas.자재)}가 따로 적혀 있어 큰 쪽만 셈`);
+  if (areas.관급 > 0) notes.push(`부직포 자재 ${text(areas.관급)}는 관급으로 적혀 있어 뺌`);
+  const files = [...new Set(rows.map(fileOf))];
+  if (files.length > 1) notes.push(`내역서 ${files.length}개를 더한 값`);
+  if (totalArea > 0 && otherQuantities.length > 0) notes.push(`㎡가 아닌 수량은 총량에서 빠짐(${otherQuantities.join(", ")})`);
+  if (totalArea > 0 && undecided) notes.push("수량을 읽지 못한 줄이 있음(내역서 확인 필요)");
   const items = [...new Set(rows.map(itemOf).filter(Boolean))];
   const name = rows[0]!.noticeName ?? "";
   const aside = all.every((row) => row.knownBefore)
@@ -116,7 +147,7 @@ export function summarizeNotice(all: MissedRow[]): MissedNotice {
             : otherQuantities.length > 0
               ? `㎡로 바꿀 수 없는 수량(${otherQuantities.join(", ")})`
               : `총 ${Math.round(totalArea).toLocaleString("ko-KR")}㎡로 1,000㎡ 이하`;
-  return { rows: all, totalArea, otherQuantities, items, places: [...new Set(rows.map(placeOf).filter(Boolean))], aside };
+  return { rows: all, totalArea, otherQuantities, items, places: [...new Set(rows.map(placeOf).filter(Boolean))], notes, aside };
 }
 
 /** 공고가 올라온 뒤 낙찰까지 걸린 날. */
@@ -139,24 +170,27 @@ export function buildReportSheets(notices: MissedNotice[]): XlsxSheet[] {
   const columns: [string, number, (notice: MissedNotice, index: number) => XlsxCell][] = [
     ["번호", 6, (_, index) => index + 1],
     ["낙찰일", 12, (n) => (n.rows[0]!.awardDate ?? "").slice(0, 10)],
+    ["공고일", 12, (n) => n.rows[0]!.postedDate ?? ""],
+    ["공고부터 낙찰까지(일)", 12, (n) => waitDays(n)],
+    ["공고번호", 20, (n) => n.rows[0]!.noticeNumber],
     ["공고명", 46, (n) => n.rows[0]!.noticeName ?? ""],
-    ["부직포 총수량(㎡)", 14, (n) => (n.totalArea > 0 ? n.totalArea : null)],
-    ["품명 · 규격 · 항목별 수량", 46, (n) => n.items.join("\n")],
     ["발주기관", 26, (n) => n.rows[0]!.demandAgency ?? ""],
+    ["낙찰금액(원)", 16, (n) => n.rows[0]!.awardAmount],
     ["낙찰업체", 22, (n) => n.rows[0]!.bidderName ?? ""],
     ["낙찰업체 전화", 16, (n) => n.rows.find((row) => row.bidderPhone)?.bidderPhone ?? ""],
-    ["낙찰금액(원)", 16, (n) => n.rows[0]!.awardAmount],
+    ["부직포 규격과 수량", 50, (n) => n.items.join("\n")],
+    ["부직포 총 물량(㎡)", 14, (n) => (n.totalArea > 0 ? n.totalArea : null)],
+    ["수량 확인", 36, (n) => n.notes.join("\n")],
     ["현장 주소", 32, (n) => n.rows.find((row) => row.siteAddress)?.siteAddress ?? ""],
     ["공사기간(일)", 11, (n) => n.rows.find((row) => row.constructionDays)?.constructionDays ?? null],
     ["내역서 파일", 34, (n) => [...new Set(n.rows.map((row) => row.fileName ?? "").filter(Boolean))].join("\n")],
     ["내역서 위치", 22, (n) => n.places.join("\n")],
     ["전에는", 18, (n) => (n.rows.every((row) => row.knownBefore) ? "부직포로 나옴" : n.rows.some((row) => row.titleOnlyBefore) ? "제목 키워드로만 나옴" : "안 나옴")],
     ["12/31 모음에", 14, (n) => (n.rows.every((row) => row.addedLater) ? "없었음(새로 추가)" : "있었음")],
-    ["공고번호", 20, (n) => n.rows[0]!.noticeNumber],
     ["검색 계정", 12, (n) => [...new Set(n.rows.map((row) => row.username))].join(", ")],
   ];
   const sheet = (name: string, list: MissedNotice[], extra: typeof columns = []): XlsxSheet => {
-    const used = [...columns.slice(0, 3), ...extra, ...columns.slice(3)];
+    const used = [...columns.slice(0, 1), ...extra, ...columns.slice(1)];
     return {
       name,
       headers: used.map(([header]) => header),
@@ -164,8 +198,10 @@ export function buildReportSheets(notices: MissedNotice[]): XlsxSheet[] {
       rows: list.map((notice, index) => used.map(([, , value]) => value(notice, index))),
     };
   };
+  const main = notices.filter((notice) => notice.aside === null);
   return [
-    sheet("놓친 부직포 공고", notices.filter((notice) => notice.aside === null)),
+    sheet("오래 걸린 공사", main.filter(isLongWait)),
+    sheet("그 밖의 놓친 공고", main.filter((notice) => !isLongWait(notice))),
     sheet("따로 확인", notices.filter((notice) => notice.aside !== null), [["따로 둔 이유", 36, (n) => n.aside ?? ""]]),
   ];
 }
@@ -212,7 +248,7 @@ export function buildReportMail(notices: MissedNotice[], left: number): { subjec
     html: `<div style="font-family:sans-serif;font-size:14px;color:#222;">
       <p>brog2b가 놓쳤던 부직포 공고 <b>${main.length}건</b>(총 ${area}㎡)을 엑셀 하나로 모은 최종본입니다. 12/31에 보낸 모음에 없던 공고가 <b>${added.length}건</b> 들어 있습니다.</p>
       ${left > 0 ? `<p style="color:#a11;"><b>아직 확인하지 못한 공고가 ${left.toLocaleString("ko-KR")}건 있습니다.</b> 나라장터에서 상세나 첨부 목록을 받지 못했습니다.</p>` : ""}
-      <p>낙찰일 2026-10-30~12-29를 고친 프로그램으로 다시 검색했고, 9월 14일부터의 낙찰분 가운데 낙찰 목록에서 빠졌던 공고도 함께 확인했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 첫 시트에 넣었습니다.</p>
+      <p>2026년 9월 14일부터 12월 29일까지 낙찰된 공사를 고친 프로그램으로 다시 확인했습니다. 총 1,000㎡가 넘고 전에 부직포로 나온 적이 없는 공고만 모았습니다. 공고가 올라온 뒤 낙찰까지 14일 넘게 걸려 예전에는 목록에서 빠졌던 공사 <b>${main.filter(isLongWait).length}건</b>을 첫 시트에 따로 두었습니다.</p>
       ${top ? `<p style="margin-bottom:4px;">새로 추가된 공고 가운데 수량이 큰 ${Math.min(10, added.length)}건입니다.</p><ol style="margin-top:0;">${top}</ol>` : ""}
       ${aside > 0 ? `<p>1,000㎡ 이하로 계산되거나 수량이 확실하지 않은 ${aside}건은 "따로 확인" 시트에 이유와 함께 넣었습니다.</p>` : ""}
     </div>`,
@@ -237,7 +273,7 @@ async function sendReport(left: number): Promise<void> {
     const mail = buildReportMail(notices, left);
     handedOver = true;
     const sent = await sendMailToOwner({ ...mail, attachments: [{ filename: "brog2b_놓친_부직포_공고_모음_최종.xlsx", path: file }] });
-    const result = { status: "sent", missed: sheets[0]!.rows.length, aside: sheets[1]!.rows.length, left, ...sent };
+    const result = { status: "sent", long: sheets[0]!.rows.length, others: sheets[1]!.rows.length, aside: sheets[2]!.rows.length, left, ...sent };
     await record(result);
     logger.info(result, "놓친 부직포 모음 최종 메일: 발송 완료");
   } catch (error) {

@@ -34,6 +34,7 @@ import { kstToday, shiftKstDate, isKoreanHoliday, isNonBusinessDay, type KstDate
 import { SCAN_ROOT, resolveMatchAttachmentPath } from "./scan-storage";
 import { buildMatchesXlsx, groupMatchesByNotice, listAwardedMatchesForRun } from "./matches-store";
 import { sendScanResultEmail, type ScanResultEmailAttachment } from "./mailer";
+import { reconcileRecentAwards } from "./award-reconcile";
 import { logger } from "./logger";
 import { extractConstructionPeriod, extractConstructionPeriodFromDetail } from "./construction-period";
 import { summarizeNeed, type QualifiedRow } from "./need-qualifier";
@@ -197,7 +198,7 @@ const LATE_AWARDS_SINCE = "2026-12-30";
 // 나라장터 날짜 필드는 "YYYY-MM-DD" 또는 "YYYY-MM-DD HH:MI:SS" 형태로 온다.
 // 앞 10자리만 취해 날짜 키로 비교한다(문자열 사전식 비교 = 날짜순 비교가 그대로
 // 성립하는 "YYYY-MM-DD" 형식이므로).
-function extractDateKey(raw: unknown): string | null {
+export function extractDateKey(raw: unknown): string | null {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return null;
   const key = trimmed.slice(0, 10);
@@ -1937,6 +1938,12 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
         alerts.push(...judgeVolume(await loadVolumeUnits(run.adminUserId, run.id)));
       } catch (error) {
         logger.warn({ err: error, runId: run.id }, "건수 급감 확인 실패(메일은 그대로 보냄)");
+      }
+      try {
+        alerts.push(...(await reconcileRecentAwards(run.adminUserId, settings, resolveWorkSources(settings.workCategories))));
+      } catch (error) {
+        logger.warn({ err: error, runId: run.id }, "낙찰 건수 맞춰 보기 실패(메일은 그대로 보냄)");
+        alerts.push("나라장터 낙찰 건수와 확인한 건수를 오늘은 맞춰 보지 못했습니다(나라장터 목록을 받지 못함).");
       }
     }
     if (alerts.length > 0) logger.warn({ runId: run.id, adminUserId: run.adminUserId, alerts }, "매일 검색 알림");

@@ -23,6 +23,8 @@ export interface ScanRun {
   finishedAt?: string | null;
   /** 이 실행이 못 봐서 서버가 자동으로 다시 보기로 넘긴 건수. */
   waitingCount?: number;
+  /** 이 실행의 대상일에 낙찰됐지만 나중에 찾은 공고 수. */
+  lateFound?: number;
   /** 서버가 스스로 돌린 "못 본 공고 다시 보기" 실행인가. */
   recheck?: boolean;
 }

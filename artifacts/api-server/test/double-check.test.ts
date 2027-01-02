@@ -7,6 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { crossCheckFile, crossCheckText, rawFileHasKeyword } from "../src/lib/cross-check";
 import { buildHtml, buildScanResultSubject } from "../src/lib/mailer";
+import { dayGaps, gapAlert } from "../src/lib/award-reconcile";
 import { buildReportMail, buildReportSheets, groupMissedNotices, pieceArea, reportDecision, type MissedRow } from "../src/lib/missed-report";
 import type { ScanIssue } from "../src/lib/scan-issues";
 import { judgeVolume } from "../src/lib/volume-alert";
@@ -109,6 +110,17 @@ test("결과 메일: 0건이어도 내용이 있고, 못 읽은 내역서·이�
   assert.match(buildScanResultSubject({ ...empty, issues: [issue("awards", "공사 2026-12-30")] }), /^\[확인 필요\]/);
 });
 
+test("낙찰 건수 맞춰 보기: 못 본 공고가 있는 날만 아침 메일에 적는다", () => {
+  const awards = [
+    { key: "A-000", day: "2026-12-31" }, { key: "B-000", day: "2026-12-31" }, { key: "C-000", day: "2026-12-30" },
+  ];
+  assert.deepEqual(dayGaps(awards, new Set()), []);
+  assert.deepEqual(gapAlert("공사", []), []);
+  const gaps = dayGaps(awards, new Set(["B-000"]));
+  assert.deepEqual(gaps, [{ day: "2026-12-31", awards: 2, unseen: 1 }]);
+  assert.match(gapAlert("공사", gaps)[0]!, /12\/31 낙찰 2건 중 1건 확인\./);
+});
+
 const row = (noticeNumber: string, quantityText: string, item: string, over: Partial<MissedRow> = {}): MissedRow => ({
   adminId: 1, username: "a", noticeNumber, noticeName: `${noticeNumber} 공사`, demandAgency: "기관", bidderName: "업체", bidderPhone: "02-000-0000",
   awardAmount: 100, awardDate: "2026-12-24", siteAddress: null, constructionDays: null, quantityText,
@@ -140,18 +152,39 @@ test("놓친 공고 모음: 1,000㎡ 넘는 새 공고만 첫 시트에, 나머�
   assert.deepEqual(of("A").places, ["내역서 35행"]);
 
   const sheets = buildReportSheets(notices);
-  assert.deepEqual(sheets.map((s) => s.rows.length), [4, 4]);
+  assert.deepEqual(sheets.map((s) => s.rows.length), [0, 4, 4]);
   const file = await writeXlsx(sheets, "report_test");
   try {
-    const xml = execFileSync("unzip", ["-p", file, "xl/worksheets/sheet1.xml"], { encoding: "utf8" });
+    const xml = execFileSync("unzip", ["-p", file, "xl/worksheets/sheet2.xml"], { encoding: "utf8" });
     assert.match(xml, /<v>7624<\/v>/);
-    assert.match(execFileSync("unzip", ["-p", file, "xl/workbook.xml"], { encoding: "utf8" }), /놓친 부직포 공고.*따로 확인/);
+    assert.match(execFileSync("unzip", ["-p", file, "xl/workbook.xml"], { encoding: "utf8" }), /오래 걸린 공사.*그 밖의 놓친 공고.*따로 확인/);
   } finally {
     await rm(file, { force: true });
   }
   const mail = buildReportMail(notices, 12);
   assert.match(mail.subject, /4건\(새로 추가 0건\) \(일부 미확인\)/);
   assert.match(mail.html, /아직 확인하지 못한 공고가 12건/);
+});
+
+test("놓친 공고 모음: 겹쳐 적힌 수량은 한 번만 세고, 오래 걸린 공사는 첫 시트에 둔다", () => {
+  const long = { workCategory: "공사", postedDate: "2026-10-29", awardDate: "2026-12-22" };
+  const notices = groupMissedNotices([
+    // 칠평천: 설치와 관급 자재
+    row("A", "18,729 ㎡", "부직포설치 / 육상(사면)", long), row("A", "18,957 ㎡", "부직포(필터매트)-관급 / 3t/m (350g/㎡)", long),
+    // 구암천: 설치와 자재(할증 포함)
+    row("B", "12,869 ㎡", "... 부직포 설치 / 350g/㎡", long), row("B", "14,799 ㎡", "... 필터매트(부직포) / 350g/㎡", long),
+    // 성균관대-화서간: 총체와 1차
+    row("C", "38,999 ㎡", "방초매트설치 / 부직포,400g/㎡", { ...long, storedPath: "C/01 설계예산서-총체-26하.xlsx" }),
+    row("C", "24,662 ㎡", "방초매트설치 / 부직포,400g/㎡", { ...long, storedPath: "C/02 설계예산서-1차-26하.xlsx" }),
+    // 토목과 건축은 따로 쓰는 물량
+    row("D", "2,109 ㎡", "건축물보양 / 콘크리트. 부직포", { ...long, postedDate: "2026-12-20", storedPath: "D/건축.xlsx" }),
+    row("D", "600 ㎡", "..부직포설치 / 2.0t/m(350g/㎡)", { ...long, postedDate: "2026-12-20", storedPath: "D/토목.xlsx" }),
+  ]);
+  assert.deepEqual(notices.map((n) => [n.rows[0]!.noticeNumber, n.totalArea]), [["C", 38999], ["A", 18729], ["B", 14799], ["D", 2709]]);
+  assert.match(notices[1]!.notes.join(), /관급/);
+  const sheets = buildReportSheets(notices);
+  assert.deepEqual(sheets.map((s) => s.rows.map((r) => r[4])), [["C", "A", "B"], ["D"], []]);
+  assert.equal(sheets[0]!.rows[0]![3], 54);
 });
 
 test("놓친 공고 모음 최종본: 남은 공고를 다 본 뒤 낮에, 늦어도 기한에는 보낸다", () => {

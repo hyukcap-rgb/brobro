@@ -8,4 +8,8 @@
 
 export type ListMatchesParams = {
 limit?: number;
+/**
+ * 쉼표로 구분한 scanRunId 목록. 그 실행이 찾은 결과와, 그 실행의 대상일에 낙찰됐지만 나중에 찾은 결과를 함께 내려준다.
+ */
+scanRunIds?: string;
 };
