@@ -30,6 +30,10 @@ export interface MissedRow {
   bidderPhone: string | null;
   awardAmount: number | null;
   awardDate: string | null;
+  /** 공고가 올라온 날. */
+  postedDate?: string | null;
+  workCategory?: string | null;
+  storedPath?: string | null;
   siteAddress: string | null;
   constructionDays: number | null;
   quantityText: string | null;
@@ -115,6 +119,16 @@ export function summarizeNotice(all: MissedRow[]): MissedNotice {
   return { rows: all, totalArea, otherQuantities, items, places: [...new Set(rows.map(placeOf).filter(Boolean))], aside };
 }
 
+/** 공고가 올라온 뒤 낙찰까지 걸린 날. */
+export function waitDays(notice: MissedNotice): number | null {
+  const { postedDate, awardDate } = notice.rows[0]!;
+  const days = Math.round((Date.parse((awardDate ?? "").slice(0, 10)) - Date.parse((postedDate ?? "").slice(0, 10))) / 86_400_000);
+  return Number.isFinite(days) ? days : null;
+}
+
+/** 공고부터 낙찰까지 14일이 넘어, 예전에는 낙찰 목록에서 아예 빠졌던 공사. */
+export const isLongWait = (notice: MissedNotice): boolean => notice.rows[0]!.workCategory === "공사" && (waitDays(notice) ?? 0) > 14;
+
 export function groupMissedNotices(rows: MissedRow[]): MissedNotice[] {
   const groups = new Map<string, MissedRow[]>();
   for (const row of rows) groups.set(row.noticeNumber, [...(groups.get(row.noticeNumber) ?? []), row]);
@@ -160,7 +174,9 @@ export async function loadMissedRows(): Promise<MissedRow[]> {
   const { rows } = await pool.query<MissedRow & { awardAmount: string | number | null }>(
     `SELECT m.admin_user_id AS "adminId", u.username, m.notice_number AS "noticeNumber", m.notice_name AS "noticeName",
             m.demand_agency AS "demandAgency", m.bidder_name AS "bidderName", m.bidder_phone AS "bidderPhone",
-            m.award_amount AS "awardAmount", m.award_date AS "awardDate", m.site_address AS "siteAddress",
+            m.award_amount AS "awardAmount", m.award_date AS "awardDate", m.work_category AS "workCategory",
+            m.attachment_stored_path AS "storedPath",
+            (SELECT left(d.detail_json->>'bidNtceDt', 10) FROM notice_detail_cache d WHERE d.notice_number = m.notice_number) AS "postedDate", m.site_address AS "siteAddress",
             m.construction_days AS "constructionDays", m.quantity_text AS "quantityText",
             m.surrounding_text AS "surroundingText", m.attachment_file_name AS "fileName",
             EXISTS (SELECT 1 FROM awarded_matches o WHERE o.admin_user_id = m.admin_user_id AND o.notice_number = m.notice_number AND o.created_at < $1

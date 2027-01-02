@@ -31,7 +31,7 @@ export async function listAwardedMatches(
     .from(awardedMatchesTable)
     .where(and(...conditions))
     .orderBy(desc(awardedMatchesTable.createdAt))
-    .limit(Math.max(1, Math.min(5000, limit)));
+    .limit(Math.max(1, limit));
 }
 
 // 요구사항(2026-09-13 사용자 요청: "히스토리는 계속 누적으로 남겨두고 다만

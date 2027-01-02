@@ -359,8 +359,8 @@ export async function computeTargetDatesWithGapFill(
   return dates;
 }
 
-/** 이날 낙찰 정보가 등록된 건 전부(등록일 = 낙찰일). */
-export async function fetchAwardsForDate(date: KstDate, source: WorkSource): Promise<Record<string, unknown>[]> {
+/** 이날 낙찰 정보가 등록된 건 전부(등록일 = 낙찰일). by "개찰"은 이날 개찰한 건 전부로, 목록이 빠짐없는지 맞춰 볼 때 쓴다. */
+export async function fetchAwardsForDate(date: KstDate, source: WorkSource, by: "등록" | "개찰" = "등록"): Promise<Record<string, unknown>[]> {
   const key = process.env.DATA_GO_KR_SERVICE_KEY;
   if (!key) throw new Error("DATA_GO_KR_SERVICE_KEY가 설정되지 않았습니다.");
   const items: Record<string, unknown>[] = [];
@@ -371,7 +371,7 @@ export async function fetchAwardsForDate(date: KstDate, source: WorkSource): Pro
       `serviceKey=${formatServiceKey(key)}`,
       `pageNo=${page}`,
       "numOfRows=999",
-      "inqryDiv=1",
+      `inqryDiv=${by === "등록" ? 1 : 3}`,
       `inqryBgnDt=${date.compact}0000`,
       `inqryEndDt=${date.compact}2359`,
       "type=json",

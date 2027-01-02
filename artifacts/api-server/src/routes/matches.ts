@@ -52,6 +52,9 @@ router.delete("/matches/duplicates", async (req, res) => {
 
 // 요구사항(2026-09-10 사용자 요청: "csv 다운로드는 없어도 돼. 헷갈려"): 엑셀
 // 다운로드 하나만 남기고 CSV 다운로드는 제거한다.
+// 누적 엑셀은 지난 결과 전체다. 예전 상한 5,000행은 누적이 4,533행이 된 2027-01-02에 없앴다(넘으면 오래된 것부터 말없이 빠진다).
+const EXPORT_LIMIT = 1_000_000;
+
 // 요구사항(2026-09-23 사용자 요청: "내가 원하는 날짜의 매칭건수를 여러개
 // 선택해서 다운로드 받을 수 있도록 수정해줘"): scanRunIds 쿼리(쉼표로 구분한
 // 실행 기록 id 목록)가 있으면 그 실행들에서 나온 매칭만 담은 엑셀을 내려주고,
@@ -65,7 +68,7 @@ router.get("/matches/export.xlsx", async (req, res) => {
         .filter((value) => Number.isInteger(value) && value > 0)
     : undefined;
   try {
-    const matches = await listAwardedMatches(req.session.userId!, 5000, scanRunIds);
+    const matches = await listAwardedMatches(req.session.userId!, EXPORT_LIMIT, scanRunIds);
     const xlsxPath = await buildMatchesXlsx(matches);
     res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     const fileName = scanRunIds?.length ? "선택한_낙찰검색결과.xlsx" : "누적_낙찰검색결과.xlsx";
