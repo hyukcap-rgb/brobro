@@ -1,5 +1,7 @@
 # 나라장터 공고 첨부문서 검색 — Claude handoff
 
+> **먼저 읽을 것:** 검색, 결과 메일, 첨부 읽기를 고치기 전에 [낙찰 공고를 놓치지 않는 설계](docs/missed-notice-design.md)를 읽는다.
+
 This archive contains the application source, workspace configuration, API contract, generated API client/Zod types, and document-processing code.
 
 ## Install and run

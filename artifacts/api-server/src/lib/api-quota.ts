@@ -24,7 +24,9 @@ export async function ensureApiQuotaSchema(): Promise<void> {
           scan_started_at TIMESTAMPTZ,
           scan_finished_at TIMESTAMPTZ,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
+        );
+        ALTER TABLE api_quota_days ADD COLUMN IF NOT EXISTS scan_attempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE api_quota_days ADD COLUMN IF NOT EXISTS mail_sent_at TIMESTAMPTZ;
       `)
       .then(() => {
         ensured.done = true;
@@ -193,9 +195,10 @@ export async function markDailyScanStarted(): Promise<void> {
   const day = kstToday().key;
   await ensureApiQuotaSchema();
   await pool.query(
-    `INSERT INTO api_quota_days (day, calls, scan_started_at, scan_finished_at)
-     VALUES ($1, 0, now(), NULL)
-     ON CONFLICT (day) DO UPDATE SET scan_started_at = now(), scan_finished_at = NULL, updated_at = now()`,
+    `INSERT INTO api_quota_days (day, calls, scan_started_at, scan_finished_at, scan_attempts)
+     VALUES ($1, 0, now(), NULL, 1)
+     ON CONFLICT (day) DO UPDATE SET scan_started_at = now(), scan_finished_at = NULL, updated_at = now(),
+       scan_attempts = api_quota_days.scan_attempts + 1`,
     [day],
   );
 }
@@ -209,6 +212,25 @@ export async function markDailyScanFinished(): Promise<void> {
      ON CONFLICT (day) DO UPDATE SET scan_finished_at = now(), updated_at = now()`,
     [day],
   );
+}
+
+/** 오늘 아침 결과 메일이 한 사람에게라도 나갔다(보낼 사람이 없는 계정뿐이면 보낸 것으로 친다). */
+export async function markDailyMailSent(): Promise<void> {
+  await ensureApiQuotaSchema();
+  await pool.query(
+    "INSERT INTO api_quota_days (day, calls, mail_sent_at) VALUES ($1, 0, now()) ON CONFLICT (day) DO UPDATE SET mail_sent_at = now(), updated_at = now()",
+    [kstToday().key],
+  );
+}
+
+/** 오늘 아침 검색이 어디까지 갔는가(scan-watch.ts). */
+export async function getDailyScanProgress(): Promise<{ attempts: number; finished: boolean; mailed: boolean }> {
+  await ensureApiQuotaSchema();
+  const { rows } = await pool.query<{ attempts: number; finished: boolean; mailed: boolean }>(
+    "SELECT scan_attempts AS attempts, scan_finished_at IS NOT NULL AS finished, mail_sent_at IS NOT NULL AS mailed FROM api_quota_days WHERE day = $1",
+    [kstToday().key],
+  );
+  return rows[0] ?? { attempts: 0, finished: false, mailed: false };
 }
 
 export type ApiQuotaStatus = {

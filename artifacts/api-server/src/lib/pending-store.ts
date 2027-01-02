@@ -56,9 +56,7 @@ export async function ensurePendingTables(): Promise<void> {
        CREATE TABLE IF NOT EXISTS pending_recheck_runs (
          run_id INTEGER PRIMARY KEY, admin_user_id INTEGER NOT NULL, origin TEXT NOT NULL,
          mailed_run_id INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
-       CREATE TABLE IF NOT EXISTS checked_notices (
-         admin_user_id INTEGER NOT NULL, key TEXT NOT NULL, checked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-         PRIMARY KEY (admin_user_id, key));`,
+       ALTER TABLE pending_lookups ADD COLUMN IF NOT EXISTS mailed_run_id INTEGER;`,
     )
     .catch((error) => {
       ready = null;
@@ -80,8 +78,9 @@ export async function ensureOneOffTable(): Promise<void> {
   `);
 }
 
-/** 남긴다. 저장에 실패하면 예외를 올려 검색을 "실패"로 끝낸다. 조용히 빠지는 것보다 낫고, 다음 날 그 날짜를 다시 본다. */
-export async function savePending(entry: PendingEntry): Promise<void> {
+/** 남긴다. 저장에 실패하면 예외를 올려 검색을 "실패"로 끝낸다. 조용히 빠지는 것보다 낫고, 다음 날 그 날짜를 다시 본다.
+ * 여러 번 실패해 그만두기로 했으면 true. */
+export async function savePending(entry: PendingEntry): Promise<boolean> {
   await ensurePendingTables();
   const quota = entry.error instanceof QuotaExceededError;
   const outage = isOutageError(entry.error);
@@ -94,34 +93,17 @@ export async function savePending(entry: PendingEntry): Promise<void> {
     counted = countsAsAttempt(entry.error, rows[0], lastNetworkSuccess());
   }
   const reason = quota ? "하루 호출 한도 초과" : outage ? OUTAGE_REASON : (entry.error instanceof Error ? entry.error.message : String(entry.error)).slice(0, 300);
-  await pool.query(
+  const { rows: saved } = await pool.query<{ gaveUp: boolean }>(
     `INSERT INTO pending_lookups (admin_user_id, key, kind, source, award, award_date, origin, reason, attempts, last_tried_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
      ON CONFLICT (admin_user_id, key) DO UPDATE SET
        reason = excluded.reason, last_tried_at = now(), award = excluded.award,
        attempts = pending_lookups.attempts + excluded.attempts,
-       gave_up_at = CASE WHEN pending_lookups.attempts + excluded.attempts >= $10 THEN COALESCE(pending_lookups.gave_up_at, now()) END`,
+       gave_up_at = CASE WHEN pending_lookups.attempts + excluded.attempts >= $10 THEN COALESCE(pending_lookups.gave_up_at, now()) END
+     RETURNING gave_up_at IS NOT NULL AS "gaveUp"`,
     [entry.adminUserId, entry.key, entry.kind, entry.source, JSON.stringify(entry.award), entry.awardDate, entry.origin, reason, counted ? 1 : 0, MAX_ATTEMPTS],
   );
-}
-
-/** 끝까지 확인한 공고를 보관함에서 지우고, 확인했다고 적는다(늦게 올라온 낙찰 건을 가려내는 데 쓴다). */
-export async function markChecked(adminUserId: number, key: string): Promise<void> {
-  await resolvePending(adminUserId, key);
-  await pool.query("INSERT INTO checked_notices (admin_user_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING", [adminUserId, key]);
-}
-
-/** 이 가운데 아직 한 번도 확인하지 않았고 보관함에도 없는 공고. */
-export async function unseenKeys(adminUserId: number, keys: string[]): Promise<Set<string>> {
-  if (keys.length === 0) return new Set();
-  await ensurePendingTables();
-  const { rows } = await pool.query<{ key: string }>(
-    `SELECT key FROM checked_notices WHERE admin_user_id = $1 AND key = ANY($2)
-     UNION SELECT key FROM pending_lookups WHERE admin_user_id = $1 AND key = ANY($2)`,
-    [adminUserId, keys],
-  );
-  const seen = new Set(rows.map((row) => row.key));
-  return new Set(keys.filter((key) => !seen.has(key)));
+  return saved[0]?.gaveUp ?? false;
 }
 
 /** 보관함에서 지운다. */
@@ -214,6 +196,13 @@ export async function registerPendingRun(runId: number, adminUserId: number, ori
   active.add(runId);
   await ensurePendingTables();
   await pool.query("INSERT INTO pending_recheck_runs (run_id, admin_user_id, origin) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [runId, adminUserId, origin]);
+}
+/** 도중에 끊긴 아침 검색. 이미 찾아 둔 결과가 이어서 돈 검색의 메일에 함께 들어가게 한다. */
+export async function carryInterruptedRuns(runs: { id: number; adminUserId: number }[]): Promise<void> {
+  await ensurePendingTables();
+  for (const run of runs) {
+    await pool.query("INSERT INTO pending_recheck_runs (run_id, admin_user_id, origin) VALUES ($1, $2, 'daily') ON CONFLICT DO NOTHING", [run.id, run.adminUserId]);
+  }
 }
 export function endPendingRun(runId: number): void {
   active.delete(runId);

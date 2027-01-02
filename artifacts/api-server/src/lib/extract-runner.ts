@@ -39,6 +39,10 @@ type WorkerMessage = {
 // 빌드 산출물은 dist/index.mjs 옆에 dist/extract-worker.mjs로 나온다(build.mjs).
 const WORKER_PATH = path.resolve(import.meta.dirname, "extract-worker.mjs");
 
+/** 결과가 너무 커서 앞부분만 넘어온 추출. 뒷부분을 못 봤으므로 "없음"으로 치지 않는다. */
+const truncated = new WeakSet<ExtractedSegment[]>();
+export const isTruncated = (segments: ExtractedSegment[]): boolean => truncated.has(segments);
+
 export class ExtractTimeoutError extends Error {
   constructor(fileName: string, timeoutMs: number) {
     super(`첨부파일 텍스트 추출 시간 초과(${Math.round(timeoutMs / 1000)}초): ${fileName}`);
@@ -74,6 +78,7 @@ function runInWorker(filePath: string, timeoutMs: number): Promise<ExtractedSegm
           ctx === undefined ? rest : { ...rest, itemContext: contexts[ctx] },
         );
         if (message.truncated) {
+          truncated.add(segments);
           logger.warn(
             {
               fileName: path.basename(filePath),

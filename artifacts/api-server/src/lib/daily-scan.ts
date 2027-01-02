@@ -39,21 +39,25 @@ import { logger } from "./logger";
 import { extractConstructionPeriod, extractConstructionPeriodFromDetail } from "./construction-period";
 import { summarizeNeed, type QualifiedRow } from "./need-qualifier";
 import type { DocRow } from "./doc-rows";
-import { checkBoqFile, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type BoqCheck, type SearchMatch } from "./boq-check";
+import { checkBoqFile, isReadableDocument, shouldReportUnread, UNDECIDED_QUANTITY_TEXT, type BoqCheck, type SearchMatch } from "./boq-check";
 import { crossCheckFile, type CrossCheckResult } from "./cross-check";
 import { addScanIssue, clearScanIssues, describeIssuesForRun, loadScanIssues, saveScanIssues, type ScanIssue } from "./scan-issues";
 import { judgeVolume, loadVolumeUnits } from "./volume-alert";
+import { decideOutcome, describeDay, listForMail, markListed, newEvidence, recordOutcome, unseenKeys } from "./notice-outcomes";
+import { buildOutcomeSection, buildOutcomeSheets } from "./outcome-report";
+import { writeXlsx } from "./xlsx-writer";
+import { markDailyMailSent } from "./api-quota";
+import { isTruncated } from "./extract-runner";
 import { loadOperationUsage, QuotaExceededError } from "./api-quota";
 import { knownNoticeDays, loadCachedDetails, prefetchNotices } from "./notice-bulk";
 import {
+  carryInterruptedRuns,
   isPendingRun,
   listLateRuns,
-  markChecked,
   markLateRunsMailed,
   pendingCounts,
   savePending,
   stopPendingRun,
-  unseenKeys,
   type PendingOrigin,
 } from "./pending-store";
 
@@ -367,6 +371,7 @@ export async function fetchAwardsForDate(date: KstDate, source: WorkSource, by: 
   const items: Record<string, unknown>[] = [];
   let page = 1;
   let totalPages = 1;
+  let totalCount = 0;
   do {
     const query = [
       `serviceKey=${formatServiceKey(key)}`,
@@ -381,9 +386,12 @@ export async function fetchAwardsForDate(date: KstDate, source: WorkSource, by: 
     const payload = readDataGoKrPayload(response, `낙찰 목록 조회(${source}, ${date.key})`);
     const body = ((payload.response as Record<string, unknown>)?.body ?? {}) as Record<string, unknown>;
     items.push(...normalizeItems(payload));
-    totalPages = Math.max(1, Math.ceil(Number(body.totalCount ?? 0) / 999));
+    totalCount = Number(body.totalCount ?? 0);
+    totalPages = Math.max(1, Math.ceil(totalCount / 999));
     page += 1;
   } while (page <= totalPages);
+  // 나라장터가 말한 총건수보다 적게 받았으면 덜 받은 것이다. 실패로 돌려 다시 받게 한다.
+  if (items.length < totalCount) throw new Error(`낙찰 목록을 덜 받음(${source}, ${date.key}): 총 ${totalCount}건 중 ${items.length}건`);
   return items;
 }
 
@@ -544,7 +552,8 @@ export async function recoverOrphanedScanRuns(): Promise<number> {
       finishedAt: new Date(),
     })
     .where(eq(dailyScanRunsTable.status, "running"))
-    .returning({ id: dailyScanRunsTable.id });
+    .returning({ id: dailyScanRunsTable.id, adminUserId: dailyScanRunsTable.adminUserId, triggerType: dailyScanRunsTable.triggerType });
+  await carryInterruptedRuns(orphaned.filter((run) => run.triggerType === "schedule"));
   if (orphaned.length > 0) {
     logger.warn({ count: orphaned.length, ids: orphaned.map((r) => r.id) }, "서버 시작: 중단된 이전 스캔 기록 정리");
   }
@@ -653,6 +662,8 @@ export async function createPendingScanRun(
   if (!run) throw new Error("스캔 작업을 생성하지 못했습니다.");
   return run;
 }
+
+export const BELOW_MIN_BUDGET = "낙찰금액이 설정한 최소 공사 규모보다 작음";
 
 type NoticeLookup = { fromCache: boolean } & (
   | { failed: null; detail: Record<string, unknown> }
@@ -880,6 +891,13 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
       const candidates = [...onTime, ...late];
       if (late.length > 0) logger.info({ runId: run.id, source, late: late.length, lateFrom }, "일별 스캔: 늦게 올라온 낙찰 건을 함께 확인");
       awardsFound += confirmedAwards.length + late.length;
+      // 금액이 설정에 못 미쳐 보지 않는 공고도 결론을 남긴다(받은 건수와 결론 합계가 같아야 한다).
+      const kept = new Set(onTime);
+      for (const award of confirmedAwards) {
+        const key = awardNoticeNumber(award);
+        if (kept.has(award) || !key) continue;
+        await recordOutcome({ adminUserId: run.adminUserId, key, source, awardDate: extractDateKey(award.fnlSucsfDate) ?? maxTargetKey, outcome: "excluded", reason: BELOW_MIN_BUDGET, award, detail: null, runId: run.id });
+      }
       funnel.skippedBudget += confirmedAwards.length - onTime.length;
       // 상세와 첨부 목록을 하루치씩 묶어 미리 받아 둔다. 여기서 못 받은 것은 아래에서 한 건씩 받는다.
       if (candidates.length > 0) {
@@ -895,7 +913,10 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
       for (const award of candidates) {
         const bidNtceNo = String(award.bidNtceNo ?? "").trim();
         const bidNtceOrd = String(award.bidNtceOrd ?? "").trim();
-        if (!bidNtceNo || !bidNtceOrd) continue;
+        if (!bidNtceNo || !bidNtceOrd) {
+          addScanIssue(run.id, { kind: "awards", noticeNumber: "번호 없음", noticeName: "번호 없음", fileName: "", reason: "공고번호 없이 온 낙찰 건" });
+          continue;
+        }
         throwIfCancelled(run.id);
         const noticeNumber = `${bidNtceNo}-${bidNtceOrd.padStart(3, "0")}`;
         if (options.pending?.shouldStop()) break;
@@ -934,6 +955,9 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         }
         const detail = lookup.detail;
         let downloadFailed: unknown = null;
+        const notDownloaded: string[] = [];
+        const evidence = newEvidence();
+        try {
 
         // 요구사항(2026-09-15 사용자 요청: "키워드 2번째를 설정할 수 있도록
         // 해줘. 낙찰금액과 공사제목만 넣으면 첫번째 키워드가 없어도 검색되게
@@ -978,6 +1002,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         const scaleAmount = Number(award.sucsfbidAmt ?? 0) || budgetAmount;
         if (scaleAmount < settings.minBudgetAmount) {
           funnel.skippedBudget += 1;
+          evidence.filtered = BELOW_MIN_BUDGET;
           break primaryPipeline;
         }
 
@@ -986,12 +1011,12 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
         // 공고까지 걸러내면 위의 예산 기준 필터와 상충해 리드를 놓치게 된다.
         const estimatedAmount = Number(detail.presmptPrce ?? 0) || null;
         if (estimatedAmount != null) {
-          if (settings.minEstimatedPrice != null && estimatedAmount < settings.minEstimatedPrice) {
+          if (
+            (settings.minEstimatedPrice != null && estimatedAmount < settings.minEstimatedPrice) ||
+            (settings.maxEstimatedPrice != null && estimatedAmount > settings.maxEstimatedPrice)
+          ) {
             funnel.skippedEstimatedPrice += 1;
-            break primaryPipeline;
-          }
-          if (settings.maxEstimatedPrice != null && estimatedAmount > settings.maxEstimatedPrice) {
-            funnel.skippedEstimatedPrice += 1;
+            evidence.filtered = "추정가격이 설정한 범위 밖";
             break primaryPipeline;
           }
         }
@@ -1019,11 +1044,13 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           source === "공사" ? classifyWorkType(detail, settings.workTypeKeywords) : { matched: true, workTypeName: null };
         if (!workTypeMatched) {
           funnel.skippedWorkType += 1;
+          evidence.filtered = "설정한 공종이 아님";
           break primaryPipeline;
         }
 
         // 요구사항 4, 5: 공사 내역/요청서 첨부파일에서 키워드(=우리가 설정한 품목) 검색.
         const attachments = collectAttachmentsByPriority(detail);
+        evidence.attachments = attachments.length;
         if (attachments.length === 0) {
           // 원인 진단용 임시 로그: 매칭이 0건인 이유가 "첨부파일 자체가 없어서"인지
           // 아니면 다른 단계(다운로드/텍스트 추출)에서 실패하는지 구분하기 위함.
@@ -1082,8 +1109,12 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: 첨부파일 다운로드 실패");
               if (shouldReportUnread(attachment.name)) {
                 funnel.unreadBoqFiles += 1;
-                downloadFailed ??= error;
                 reportIssue("unread", attachment.name, "내려받지 못함(자동으로 다시 시도함)");
+              }
+              // 이름이 내역서가 아니어도 문서면 다시 받아 본다. 안에 내역서가 있을 수 있다.
+              if (isReadableDocument(attachment.name) || shouldReportUnread(attachment.name)) {
+                downloadFailed ??= error;
+                notDownloaded.push(attachment.name);
               }
               continue;
             }
@@ -1095,6 +1126,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               } catch (error) {
                 logger.warn({ err: error, noticeNumber, fileName: attachment.name }, "일별 스캔: ZIP 압축 해제 실패");
                 funnel.unreadBoqFiles += 1;
+                evidence.unread.push(`${attachment.name}(압축을 풀지 못함)`);
                 reportIssue("unread", attachment.name, "압축을 풀지 못함");
                 continue;
               }
@@ -1116,7 +1148,10 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
                 );
                 if (shouldReportUnread(attachment.name, path.basename(searchablePath))) {
                   funnel.unreadBoqFiles += 1;
+                  evidence.unread.push(`${path.basename(searchablePath)}(파일을 열지 못함)`);
                   reportIssue("unread", path.basename(searchablePath), "파일을 열지 못함");
+                } else if (isReadableDocument(path.basename(searchablePath))) {
+                  evidence.otherUnread.push(`${path.basename(searchablePath)}(파일을 열지 못함)`);
                 }
                 continue;
               }
@@ -1186,7 +1221,13 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
                 logger.warn({ err: error, noticeNumber, fileName: path.basename(searchablePath) }, "이중 확인 실패(이 파일만 건너뜀)");
               }
               const matches = check.matches;
+              if (isTruncated(segments) && matches.length === 0) check.unreadReason ??= "글자가 너무 많아 앞부분만 읽음";
+              if (check.docKind === "boq" && segments.length > 0 && !check.unreadReason) evidence.boqRead = true;
+              if (segments.length === 0 && !check.unreadReason && isReadableDocument(path.basename(searchablePath))) {
+                evidence.otherUnread.push(`${path.basename(searchablePath)}(글자를 하나도 읽지 못함)`);
+              }
               if (check.unreadReason) {
+                evidence.unread.push(`${path.basename(searchablePath)}(${check.unreadReason})`);
                 funnel.unreadBoqFiles += 1;
                 reportIssue("unread", path.basename(searchablePath), check.unreadReason);
                 logger.warn(
@@ -1196,6 +1237,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
               }
               if (check.excludedReason) {
                 funnel.needRejectedRow += matches.length;
+                evidence.excluded.push(check.excludedReason);
                 reportIssue("excluded", path.basename(searchablePath), check.excludedReason);
                 logger.info(
                   { noticeNumber, fileName: path.basename(searchablePath), matchCount: matches.length, reason: check.excludedReason, sample: check.excludedSample },
@@ -1383,6 +1425,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             const hasNonAreaRow = candidateInserts.some((entry) => entry.need === null || entry.need.areaSqm === null);
             if (summary.totalAreaSqm !== null && summary.totalAreaSqm <= 1000 && !hasNonAreaRow) {
               finalInserts = [];
+              evidence.excluded.push(`총 ${Math.round(summary.totalAreaSqm).toLocaleString("ko-KR")}㎡로 1,000㎡ 이하`);
               reportIssue(
                 "small",
                 candidateInserts[0]!.values.attachmentFileName ?? "",
@@ -1407,6 +1450,9 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             for (const { fileName, result } of crossChecks) {
               if (result.kind === "none") continue;
               reportIssue(result.kind, fileName, result.reason);
+              if (result.kind === "suspect") evidence.suspects.push(`${fileName}: ${result.reason}`);
+              else if (result.kind === "outside") evidence.excluded.push(result.reason);
+              else evidence.mentioned = true;
               if (result.kind === "suspect") {
                 logger.warn({ noticeNumber, fileName, reason: result.reason }, "이중 확인: 글자에는 있는데 결과에 없음");
               }
@@ -1417,6 +1463,7 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
             // 리드가 남는 경우에만 "1차 키워드 있음"으로 표시해 "사용자지정"(2차
             // 키워드) 조건이 중복 적용되지 않게 한다.
             primaryMatchedAny = true;
+            evidence.found = true;
 
             // 요구사항(2026-09-18 사용자 요청: "주소는 현장주소를 1번으로 하고
             // 클릭하면 사업자 주소가 나오게 해줘. 현장주소가 가장 중요해.
@@ -1468,7 +1515,8 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
                   .returning({ id: awardedMatchesTable.id });
                 if (inserted.length > 0) matchesFound += 1;
               } catch (error) {
-                logger.warn({ err: error, noticeNumber }, "일별 스캔: 매칭 결과 저장 실패");
+                logger.error({ err: error, noticeNumber }, "일별 스캔: 매칭 결과 저장 실패(다시 봄)");
+                downloadFailed ??= error;
               }
             }
           }
@@ -1581,8 +1629,27 @@ export async function executeScanRun(run: DailyScanRun, options: ScanOptions = {
           }
         }
 
-        if (downloadFailed) await keepForLater(downloadFailed);
-        else await markChecked(run.adminUserId, noticeNumber);
+        const gaveUp = downloadFailed ? await keepForLater(downloadFailed) : false;
+        // 여러 번 받아도 안 되는 파일은 그 파일을 못 읽었다고 적고 결론을 낸다.
+        if (gaveUp) evidence.unread.push(...notDownloaded.map((name) => `${name}(여러 번 시도해도 내려받지 못함)`));
+        if (!downloadFailed || (gaveUp && notDownloaded.length > 0)) {
+          await recordOutcome({
+            adminUserId: run.adminUserId,
+            key: noticeNumber,
+            source,
+            awardDate: extractDateKey(award.fnlSucsfDate) ?? maxTargetKey,
+            ...decideOutcome(evidence),
+            award,
+            detail,
+            runId: run.id,
+          });
+        }
+        } catch (error) {
+          // 공고 하나에서 예상 못 한 오류가 나도 나머지 공고는 계속 본다. 이 공고는 남겨 두었다가 다시 본다.
+          if (error instanceof ScanCancelledError) throw error;
+          logger.error({ err: error, noticeNumber }, "일별 스캔: 공고 처리 중 오류(남겨 두었다가 다시 봄)");
+          await keepForLater(error);
+        }
       }
     }
 
@@ -1921,6 +1988,7 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
     const settings = await getAppSettings(run.adminUserId);
     if (settings.notificationEmails.length === 0) {
       logger.info({ runId: run.id, adminUserId: run.adminUserId, matches: run.matchesFound }, "일일 검색결과 메일: 이 계정은 설정에 받는 사람이 없어 보내지 않음");
+      await markDailyMailSent();
       return;
     }
     // 지난 자동 검색이 못 봤다가 그 뒤 다시 본 공고에서 찾은 것도 이번 메일에 함께 넣는다(따로 메일을 더 보내지 않는다).
@@ -1928,9 +1996,17 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
     const lateMatches = (await Promise.all(lateRuns.map((id) => listAwardedMatchesForRun(id)))).flat();
     const matches = [...(await listAwardedMatchesForRun(run.id)), ...lateMatches];
     const alerts: string[] = [];
+    const settlement: string[] = [];
     const waiting = await pendingCounts(run.adminUserId);
     if (waiting.daily > 0) alerts.push(`아직 확인하지 못한 공고 ${waiting.daily.toLocaleString("ko-KR")}건은 남겨 두었고 자동으로 다시 봅니다. 찾은 것은 다음 메일에 함께 보냅니다.`);
-    if (waiting.gaveUp > 0) alerts.push(`여러 번 시도해도 나라장터에서 받지 못한 공고가 ${waiting.gaveUp.toLocaleString("ko-KR")}건 있습니다.`);
+    // 지난 메일 뒤에 결론이 난 공고(늦게 다시 본 것 포함). 못 불러오면 예전처럼 이번 실행의 기록으로 적는다.
+    const listed = await listForMail(run.adminUserId, run.id).catch((error) => {
+      logger.error({ err: error, runId: run.id }, "공고별 결론 불러오기 실패");
+      alerts.push("공고별 결론을 불러오지 못해 이번 메일에는 직접 볼 공고 목록이 빠졌을 수 있습니다.");
+      return null;
+    });
+    const gaveUp = listed?.filter((row) => row.kind === "gave_up").length ?? waiting.gaveUp;
+    if (gaveUp > 0) alerts.push(`여러 번 시도해도 나라장터에서 받지 못한 공고가 ${gaveUp.toLocaleString("ko-KR")}건 있습니다. 아래에 이름을 적었습니다.`);
     if (run.status === "failed") {
       alerts.push(`자동 검색이 끝까지 돌지 못했습니다: ${run.errorMessage ?? "원인을 알 수 없음"}. 못 본 날짜는 다음 자동 검색 때 함께 확인합니다.`);
     } else {
@@ -1940,7 +2016,12 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
         logger.warn({ err: error, runId: run.id }, "건수 급감 확인 실패(메일은 그대로 보냄)");
       }
       try {
-        alerts.push(...(await reconcileRecentAwards(run.adminUserId, settings, resolveWorkSources(settings.workCategories))));
+        const reconciled = await reconcileRecentAwards(run.adminUserId, settings, resolveWorkSources(settings.workCategories), true);
+        alerts.push(...reconciled.alerts);
+        for (const { source, settled } of reconciled.days) {
+          // 이번 대상 날짜와, 아직 결론이 다 나지 않은 날짜를 적는다.
+          settlement.push(...settled.filter((day) => run.targetDates.includes(day.day) || day.waiting + day.gaveUp + day.missing > 0).map((day) => describeDay(source, day)));
+        }
       } catch (error) {
         logger.warn({ err: error, runId: run.id }, "낙찰 건수 맞춰 보기 실패(메일은 그대로 보냄)");
         alerts.push("나라장터 낙찰 건수와 확인한 건수를 오늘은 맞춰 보지 못했습니다(나라장터 목록을 받지 못함).");
@@ -2015,8 +2096,16 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
       logger.warn({ err: error, runId: run.id }, "일일 검색결과 메일: 엑셀 생성 실패 - 엑셀 없이 발송");
     }
 
+    let outcomePath: string | null = null;
+    if (listed && listed.length > 0) try {
+      outcomePath = await writeXlsx(buildOutcomeSheets(listed), `outcomes_${run.id}`);
+      attachments.splice(excelPath ? 1 : 0, 0, { filename: `공고별_결론_${excelLabel}.xlsx`, path: outcomePath });
+    } catch (error) {
+      logger.error({ err: error, runId: run.id }, "일일 검색결과 메일: 공고별 결론 엑셀 생성 실패");
+    }
+
     try {
-      await sendScanResultEmail({
+      const delivered = await sendScanResultEmail({
         to: settings.notificationEmails,
         dateLabel,
         matches: sortedNoticeGroups.map(({ representative: match, count }) => ({
@@ -2030,14 +2119,21 @@ async function sendScheduleResultEmailIfNeeded(run: DailyScanRun): Promise<void>
         })),
         attachments,
         issues: await loadScanIssues(run.id),
+        outcomes: listed ? buildOutcomeSection(settlement, listed) : undefined,
         awardsFound: run.awardsFound,
         alerts,
         lateNotices: new Set(
           matches.filter((match) => !run.targetDates.includes(String(match.awardDate ?? "").slice(0, 10))).map((match) => match.noticeNumber),
         ).size,
       });
-      await markLateRunsMailed(lateRuns, run.id);
+      // 한 사람에게도 못 보냈으면 보냈다고 적지 않는다. 다음 메일에 다시 넣고, 서버 밖 확인이 실패로 알린다.
+      if (delivered > 0) {
+        await markLateRunsMailed(lateRuns, run.id);
+        if (listed) await markListed(run.adminUserId, listed.map((row) => row.key), run.id);
+        if (run.triggerType === "schedule") await markDailyMailSent();
+      }
     } finally {
+      if (outcomePath) await rm(outcomePath, { force: true }).catch(() => undefined);
       if (excelPath) await rm(excelPath, { force: true }).catch(() => undefined);
     }
   } catch (error) {

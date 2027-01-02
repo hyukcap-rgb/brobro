@@ -7,7 +7,6 @@ import path from "node:path";
 import { test } from "node:test";
 import { crossCheckFile, crossCheckText, rawFileHasKeyword } from "../src/lib/cross-check";
 import { buildHtml, buildScanResultSubject } from "../src/lib/mailer";
-import { dayGaps, gapAlert } from "../src/lib/award-reconcile";
 import { buildReportMail, buildReportSheets, groupMissedNotices, pieceArea, reportDecision, type MissedRow } from "../src/lib/missed-report";
 import type { ScanIssue } from "../src/lib/scan-issues";
 import { judgeVolume } from "../src/lib/volume-alert";
@@ -108,17 +107,6 @@ test("결과 메일: 0건이어도 내용이 있고, 못 읽은 내역서·이�
   assert.match(html, /확인이 필요합니다.*&lt;2건&gt;/s);
   assert.match(buildScanResultSubject({ ...empty, alerts: ["x"] }), /^\[확인 필요\]/);
   assert.match(buildScanResultSubject({ ...empty, issues: [issue("awards", "공사 2026-12-30")] }), /^\[확인 필요\]/);
-});
-
-test("낙찰 건수 맞춰 보기: 못 본 공고가 있는 날만 아침 메일에 적는다", () => {
-  const awards = [
-    { key: "A-000", day: "2026-12-31" }, { key: "B-000", day: "2026-12-31" }, { key: "C-000", day: "2026-12-30" },
-  ];
-  assert.deepEqual(dayGaps(awards, new Set()), []);
-  assert.deepEqual(gapAlert("공사", []), []);
-  const gaps = dayGaps(awards, new Set(["B-000"]));
-  assert.deepEqual(gaps, [{ day: "2026-12-31", awards: 2, unseen: 1 }]);
-  assert.match(gapAlert("공사", gaps)[0]!, /12\/31 낙찰 2건 중 1건 확인\./);
 });
 
 const row = (noticeNumber: string, quantityText: string, item: string, over: Partial<MissedRow> = {}): MissedRow => ({

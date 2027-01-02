@@ -2,7 +2,7 @@ import { logAutoScanScope } from "./lib/auto-scan";
 import app from "./app";
 import { logger } from "./lib/logger";
 import { ensureAdminSeeded, ensureExtraAdminSeeded } from "./lib/auth";
-import { startDailyScanScheduler, startAttachmentCleanupScheduler } from "./lib/scheduler";
+import { startDailyScanScheduler, startAttachmentCleanupScheduler, startScanWatch } from "./lib/scheduler";
 import { ensureApiQuotaSchema } from "./lib/api-quota";
 import { recoverOrphanedScanRuns, resendScheduleResultEmailsForDate } from "./lib/daily-scan";
 import { clearStoredBidderAddresses, repairImplausibleQuantities } from "./lib/matches-store";
@@ -11,6 +11,7 @@ import { requestBuffer, formatServiceKey, compactDate } from "./lib/bid-processi
 import { ensureSchema } from "@workspace/db";
 import { startConstructionPeriodBackfill } from "./lib/construction-period-backfill";
 import { startPendingLookups } from "./lib/pending-lookups";
+import { startNarafileWatch } from "./lib/narafile-watch";
 import { startMissedReport } from "./lib/missed-report";
 import { logRunViews } from "./lib/scan-run-view";
 
@@ -130,6 +131,8 @@ ensureSchema()
   .then(() => startAttachmentCleanupScheduler())
   .then(() => startConstructionPeriodBackfill())
   .then(() => startPendingLookups())
+  .then(() => startScanWatch())
+  .then(() => startNarafileWatch())
   .then(() => void logRunViews().catch((error) => logger.warn({ err: error }, "실행 기록 표시 확인 실패(무시)")))
   .then(() => void logAutoScanScope().catch((error) => logger.warn({ err: error }, "계정별 검색 범위 확인 실패(무시)")))
   .then(() => startMissedReport())

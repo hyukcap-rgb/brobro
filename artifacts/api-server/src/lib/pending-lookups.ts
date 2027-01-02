@@ -17,7 +17,11 @@ import {
   selectCandidates,
   type WorkSource,
 } from "./daily-scan";
-import { shiftKstDate } from "./kr-holidays";
+import { logSettlement, reconcileRecentAwards } from "./award-reconcile";
+import { splitAutoScan } from "./auto-scan";
+import { BELOW_MIN_BUDGET } from "./daily-scan";
+import { recordOutcome, requeueNoAttachment } from "./notice-outcomes";
+import { kstToday, shiftKstDate } from "./kr-holidays";
 import { logger } from "./logger";
 import { lookupUrls } from "./notice-bulk";
 import {
@@ -109,7 +113,9 @@ async function recheckNotices(batch: PendingBatch, mayCall: (url: string) => boo
   for (const row of batch.rows) {
     const wanted = sources.includes(row.source as WorkSource) && selectCandidates([row.award], () => true, settings).candidates.length > 0;
     if (wanted) rows.push(row);
-    else await resolvePending(batch.adminUserId, row.key);
+    else if (sources.includes(row.source as WorkSource)) {
+      await recordOutcome({ adminUserId: batch.adminUserId, key: row.key, source: row.source, awardDate: row.awardDate, outcome: "excluded", reason: BELOW_MIN_BUDGET, award: row.award, detail: null, runId: null });
+    } else await resolvePending(batch.adminUserId, row.key);
   }
   if (rows.length === 0) return "done";
   const dates = rows.map((row) => row.awardDate).sort();
@@ -141,7 +147,22 @@ async function recheckNotices(batch: PendingBatch, mayCall: (url: string) => boo
   }
 }
 
+let upkeepDay = "";
+/** 하루 한 번, 아침 검색이 끝난 뒤: 결론이 없는 공고와 첨부가 없던 공고를 다시 볼 목록에 넣는다. */
+async function dailyUpkeep(dailyScanDone: boolean): Promise<void> {
+  const today = kstToday().key;
+  if (!dailyScanDone || upkeepDay === today) return;
+  const admins = await db.select({ id: adminUsersTable.id, username: adminUsersTable.username }).from(adminUsersTable).orderBy(adminUsersTable.id);
+  for (const admin of splitAutoScan(admins).on) {
+    const settings = await getAppSettings(admin.id);
+    await reconcileRecentAwards(admin.id, settings, resolveWorkSources(settings.workCategories), false);
+    await requeueNoAttachment(admin.id);
+  }
+  upkeepDay = today;
+}
+
 let pausedUntil = 0;
+let didWork = false;
 /** 한 번 깨어나 할 수 있는 만큼 한다. */
 export async function runPendingOnce(): Promise<void> {
   if (Date.now() < pausedUntil) return;
@@ -155,11 +176,17 @@ export async function runPendingOnce(): Promise<void> {
     }
     await undoOutageAttempts();
     await seedBacklog();
+    await dailyUpkeep(quota.dailyScanDone).catch((error) => logger.warn({ err: error }, "낙찰 건수 맞춰 보기 실패(5분 뒤 다시)"));
     const awards = await nextPendingBatch("awards", SOURCES, 20);
     if (awards) await refetchAwards(awards);
     const mayCall = await backlogAllowance();
     const batch = await nextPendingBatch("notice", SOURCES.filter((source) => lookupUrls(source).every(mayCall)), BATCH);
-    if (!batch) return;
+    if (!batch) {
+      if (didWork) await logSettlement();
+      didWork = false;
+      return;
+    }
+    didWork = true;
     const result = await recheckNotices(batch, mayCall);
     if (result === "busy") return;
     if (result === "cancelled") {

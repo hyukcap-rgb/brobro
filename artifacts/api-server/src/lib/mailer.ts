@@ -86,6 +86,8 @@ export interface ScanResultEmailParams {
   attachments: ScanResultEmailAttachment[];
   /** 못 읽은 내역서, 키워드가 있지만 뺀 공고(표 아래에 이유와 함께 적는다). */
   issues?: ScanIssue[];
+  /** 결론별 합계와 직접 볼 공고(outcome-report.ts). 있으면 issues 목록 대신 적는다. */
+  outcomes?: string;
   /** 이번에 확인한 낙찰공고 수(0건일 때 "정말 없음"인지 알 수 있게 적는다). */
   awardsFound?: number;
   /** 맨 위에 눈에 띄게 적을 경고(건수 급감, 검색 실패). */
@@ -198,7 +200,7 @@ export function buildHtml(params: ScanResultEmailParams, skipped: string[] = [])
       }
       ${params.attachments.length > 0 ? `<p style="margin-top:12px;">첨부파일 ${params.attachments.length}건을 함께 보냅니다.</p>` : ""}
       ${skipped.length > 0 ? `<p style="margin-top:8px;color:#a15c00;">메일 용량 제한(25MB)으로 아래 ${skipped.length}개 파일은 첨부하지 못했습니다. 사이트에서 내려받아 주세요.<br>${skipped.map(escapeHtml).join("<br>")}</p>` : ""}
-      ${buildIssueSection(params.issues)}
+      ${params.outcomes ?? buildIssueSection(params.issues)}
       <p style="margin-top:16px;color:#777;font-size:12px;">이 메일은 나라장터 공고 검색 시스템에서 자동 발송되었습니다. 받는 주소는 설정 화면에서 추가/삭제할 수 있습니다.</p>
     </div>`;
 }
@@ -252,15 +254,17 @@ export async function sendTestEmail(to: string): Promise<void> {
 // 사람 각자가 다른 수신자 주소를 전부 볼 수 있었다. 이제는 수신자마다 메일을
 // 따로(1건씩) 보내 To 칸에 본인 주소만 보이도록 한다. 한 명에게 보내다 실패해도
 // 나머지 수신자에게는 계속 보낸다.
-export async function sendScanResultEmail(params: ScanResultEmailParams): Promise<void> {
-  if (params.to.length === 0) return;
+/** 보낸 사람 수를 돌려준다. */
+export async function sendScanResultEmail(params: ScanResultEmailParams): Promise<number> {
+  if (params.to.length === 0) return 0;
   const transporter = getTransporter();
   if (!transporter) {
     logger.warn(
       "일일 검색결과 메일 발송 건너뜀: MAIL_USER/MAIL_APP_PASSWORD 환경변수가 설정되어 있지 않습니다.",
     );
-    return;
+    return 0;
   }
+  let delivered = 0;
   const subject = buildScanResultSubject(params);
   const { included, skipped } = await fitAttachments(params.attachments);
   const html = buildHtml({ ...params, attachments: included }, skipped);
@@ -271,6 +275,7 @@ export async function sendScanResultEmail(params: ScanResultEmailParams): Promis
   for (const recipient of params.to) {
     try {
       await transporter.sendMail({ from: MAIL_USER, to: recipient, subject, html, attachments: included });
+      delivered += 1;
       logger.info(
         { to: recipient, matches: params.matches.length, attached: included.length, skipped: skipped.length },
         "일일 검색결과 메일 발송 완료",
@@ -285,6 +290,7 @@ export async function sendScanResultEmail(params: ScanResultEmailParams): Promis
           html: buildHtml({ ...params, attachments: fallbackAttachments }, fallbackSkipped),
           attachments: fallbackAttachments,
         });
+        delivered += 1;
         logger.info({ to: recipient }, "일일 검색결과 메일 발송 완료(첨부 축소 재발송)");
       } catch (retryError) {
         logger.error(
@@ -294,6 +300,7 @@ export async function sendScanResultEmail(params: ScanResultEmailParams): Promis
       }
     }
   }
+  return delivered;
 }
 
 /**

@@ -57,6 +57,12 @@ const SPREADSHEET_EXT = new Set([".xls", ".xlsx", ".xlsm", ".xlsb", ".cell"]);
 const DOCUMENT_EXT = new Set([...SPREADSHEET_EXT, ".pdf", ".hwp", ".hwpx", ".zip"]);
 export const isSpreadsheetName = (name: string): boolean => SPREADSHEET_EXT.has(path.extname(name).toLowerCase());
 
+/** 글이 들어 있는 문서인가(도면·그림·실행 파일은 아니다). */
+export const isReadableDocument = (name: string): boolean => {
+  const ext = path.extname(name).toLowerCase();
+  return DOCUMENT_EXT.has(ext) || [".7z", ".egg", ".alz", ".rar", ".doc", ".docx"].includes(ext);
+};
+
 /** 못 읽은 파일을 알려야 하는가: 엑셀·ZIP이거나 이름이 내역서인 문서. 도면·실행 파일·그림은 알리지 않는다. */
 export function shouldReportUnread(...names: string[]): boolean {
   const ext = path.extname(names[names.length - 1] ?? "").toLowerCase();

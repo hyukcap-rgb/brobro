@@ -1,15 +1,19 @@
 import cron from "node-cron";
-import { db, adminUsersTable } from "@workspace/db";
+import { and, desc, eq } from "drizzle-orm";
+import { db, adminUsersTable, dailyScanRunsTable } from "@workspace/db";
 import { runDailyScan, ScanAlreadyRunningError } from "./daily-scan";
 import { runAttachmentCleanup } from "./attachment-cleanup";
 import { cleanupOldJobs } from "./bid-processing";
 import { logger } from "./logger";
 import { splitAutoScan } from "./auto-scan";
-import { KST_TIME_ZONE } from "./kr-holidays";
-import { markDailyScanFinished, markDailyScanStarted } from "./api-quota";
+import { KST_TIME_ZONE, kstToday } from "./kr-holidays";
+import { getDailyScanProgress, markDailyScanFinished, markDailyScanStarted } from "./api-quota";
+import { sendMailToOwner } from "./mailer";
+import { shouldResume } from "./scan-watch";
 
 let started = false;
 let attachmentCleanupStarted = false;
+let running = false;
 
 // 요구사항(2026-09-18 사용자 요청: "admin 과 msjbro 는 별도의 독립적인 id
 // 야. msjbro에는 admin 의 모든 정보를 공유하지않아... 두 아이디로 입력은
@@ -20,6 +24,8 @@ let attachmentCleanupStarted = false;
 // Promise.all이 아니라 순서대로(한 계정씩 끝난 뒤 다음 계정) 실행한다 —
 // 한 계정의 실패/한도초과가 다른 계정의 실행 자체를 막지는 않는다.
 async function runDailyScanForAllAdmins(): Promise<void> {
+  if (running) return;
+  running = true;
   // API 키 공유(2026-10-19): 일일 검색의 시작/끝을 남겨 narafile(2순위)이
   // brog2b가 끝난 뒤에만 남은 호출량을 쓰도록 한다. 계정 모두를 돈 뒤에
   // 끝났다고 표시하며, 한 계정이 실패해도 finally에서 표시한다.
@@ -27,8 +33,48 @@ async function runDailyScanForAllAdmins(): Promise<void> {
   try {
     await runDailyScanForAllAdminsInner();
   } finally {
+    running = false;
     await markDailyScanFinished().catch((error) => logger.warn({ err: error }, "일일 검색 완료 표시 실패(무시)"));
   }
+}
+
+/** 이 계정의 오늘 아침 검색이 이미 끝났는가. 이어서 돌 때 메일을 두 번 보내지 않기 위함. */
+async function finishedToday(adminUserId: number): Promise<boolean> {
+  const [last] = await db
+    .select({ startedAt: dailyScanRunsTable.startedAt })
+    .from(dailyScanRunsTable)
+    .where(and(eq(dailyScanRunsTable.adminUserId, adminUserId), eq(dailyScanRunsTable.triggerType, "schedule"), eq(dailyScanRunsTable.status, "completed")))
+    .orderBy(desc(dailyScanRunsTable.startedAt))
+    .limit(1);
+  return last !== undefined && last.startedAt >= new Date(`${kstToday().key}T00:00:00+09:00`);
+}
+
+async function resumeIfNeeded(why: string): Promise<void> {
+  const progress = await getDailyScanProgress();
+  if (!shouldResume(new Date(), progress, running)) return;
+  logger.warn({ why, ...progress }, "아침 검색이 끝나지 않아 이어서 돌림");
+  await runDailyScanForAllAdmins();
+}
+
+/** 서버가 뜨고 2분 뒤 한 번, 그리고 매일 09시에 아침 검색이 끝났는지 본다. 안 끝났으면 사이트 주인에게 알린다. */
+export function startScanWatch(): void {
+  setTimeout(() => void resumeIfNeeded("서버가 다시 뜸").catch((error) => logger.error({ err: error }, "아침 검색 이어서 돌리기 실패")), 2 * 60_000).unref();
+  cron.schedule(
+    "0 9 * * *",
+    () => {
+      void (async () => {
+        const progress = await getDailyScanProgress();
+        logger.info(progress, "아침 검색 점검(09:00)");
+        if (progress.finished && progress.mailed) return;
+        const what = progress.finished ? "검색은 끝났지만 결과 메일이 나가지 않았습니다." : running ? "검색이 아직 돌고 있습니다. 끝나면 결과 메일이 갑니다." : "검색이 끝나지 않아 지금 다시 돌립니다.";
+        await sendMailToOwner({ subject: "[확인 필요] brog2b 아침 검색이 9시까지 끝나지 않음", html: `<p>${what}</p>`, attachments: [] }).catch((error) =>
+          logger.error({ err: error }, "아침 검색 지연 메일 발송 실패"),
+        );
+        await resumeIfNeeded("09시까지 안 끝남");
+      })().catch((error) => logger.error({ err: error }, "아침 검색 점검 실패"));
+    },
+    { timezone: KST_TIME_ZONE },
+  );
 }
 
 async function runDailyScanForAllAdminsInner(): Promise<void> {
@@ -36,6 +82,10 @@ async function runDailyScanForAllAdminsInner(): Promise<void> {
   const { on, off } = splitAutoScan(admins);
   for (const admin of off) logger.info({ username: admin.username }, "일별 낙찰 공고 스캔 안 함 (자동 검색을 꺼 둔 계정, 스케줄)");
   for (const admin of on) {
+    if (await finishedToday(admin.id)) {
+      logger.info({ username: admin.username }, "일별 낙찰 공고 스캔 건너뜀 (오늘 아침 검색을 이미 마침)");
+      continue;
+    }
     logger.info({ username: admin.username }, "일별 낙찰 공고 스캔 시작 (스케줄)");
     try {
       await runDailyScan(admin.id, "schedule");
