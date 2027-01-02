@@ -4,6 +4,7 @@ import { runDailyScan, ScanAlreadyRunningError } from "./daily-scan";
 import { runAttachmentCleanup } from "./attachment-cleanup";
 import { cleanupOldJobs } from "./bid-processing";
 import { logger } from "./logger";
+import { splitAutoScan } from "./auto-scan";
 import { KST_TIME_ZONE } from "./kr-holidays";
 import { markDailyScanFinished, markDailyScanStarted } from "./api-quota";
 
@@ -32,7 +33,9 @@ async function runDailyScanForAllAdmins(): Promise<void> {
 
 async function runDailyScanForAllAdminsInner(): Promise<void> {
   const admins = await db.select({ id: adminUsersTable.id, username: adminUsersTable.username }).from(adminUsersTable);
-  for (const admin of admins) {
+  const { on, off } = splitAutoScan(admins);
+  for (const admin of off) logger.info({ username: admin.username }, "일별 낙찰 공고 스캔 안 함 (자동 검색을 꺼 둔 계정, 스케줄)");
+  for (const admin of on) {
     logger.info({ username: admin.username }, "일별 낙찰 공고 스캔 시작 (스케줄)");
     try {
       await runDailyScan(admin.id, "schedule");

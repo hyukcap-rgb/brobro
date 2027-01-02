@@ -5,6 +5,7 @@
 // 때만 지운다. 다시 보는 일은 pending-lookups.ts가 한다.
 import { pool } from "@workspace/db";
 import { QuotaExceededError } from "./api-quota";
+import { AUTO_SCAN_OFF } from "./auto-scan";
 import { isOutageError, lastNetworkSuccess } from "./bid-processing";
 import { logger } from "./logger";
 
@@ -168,8 +169,9 @@ export async function nextPendingBatch(kind: "notice" | "awards", sources: strin
     AND ((attempts = 0 AND reason IS DISTINCT FROM '${OUTAGE_REASON}') OR last_tried_at IS NULL OR last_tried_at < now() - interval '30 minutes')`;
   const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin; source: string }>(
     `SELECT admin_user_id AS "adminUserId", origin, source FROM pending_lookups WHERE ${eligible}
+        AND NOT (origin = 'daily' AND admin_user_id IN (SELECT id FROM admin_users WHERE username = ANY($3)))
       ORDER BY (origin = 'daily') DESC, key DESC, admin_user_id LIMIT 1`,
-    [kind, sources],
+    [kind, sources, AUTO_SCAN_OFF],
   );
   if (!first[0]) return null;
   const { source, ...owner } = first[0];

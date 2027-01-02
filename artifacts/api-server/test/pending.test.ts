@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { UNDECIDED_QUANTITY_TEXT } from "../src/lib/boq-check";
+import { splitAutoScan } from "../src/lib/auto-scan";
 import { isDailyLimitResponse, mayUseForBacklog, operationOf, QuotaExceededError } from "../src/lib/api-quota";
 import { ATCH_FILES_KEY, isOutageError, networkPausedUntil, readDataGoKrPayload, requestBuffer } from "../src/lib/bid-processing";
 import { awardListDays, awardNoticeNumber, buildDateRange, fetchAwardsForDate, lookUpNotice, selectCandidates } from "../src/lib/daily-scan";
@@ -249,6 +250,11 @@ test("실행 기록: 한도 때문에 미뤄 둔 것은 오류로 보이지 않�
   assert.equal(viewOfRun(restarted, true).status, "cancelled", "다시 보기는 스스로 이어 간다");
   assert.equal(viewOfRun({ status: "failed", errorMessage: before, targetDates: ["2026-12-29"] }, false).errorMessage, before);
   assert.equal(viewOfRun({ status: "completed", errorMessage: before, targetDates: ["2026-09-10"] }, false).errorMessage, before, "다시 보기로 넘기지 않은 옛 실행");
+});
+
+test("쓰지 않는 계정은 매일 자동 검색에서 빠지고, admin은 그대로 돈다", () => {
+  const { on, off } = splitAutoScan([{ username: "msjbro" }, { username: "admin" }]);
+  assert.deepEqual([on.map((account) => account.username), off.map((account) => account.username)], [["admin"], ["msjbro"]]);
 });
 
 // 연결 장애 상태가 남으므로 이 파일의 마지막 테스트여야 한다.
