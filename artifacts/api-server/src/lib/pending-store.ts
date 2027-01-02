@@ -170,7 +170,7 @@ export async function nextPendingBatch(kind: "notice" | "awards", sources: strin
   const { rows: first } = await pool.query<{ adminUserId: number; origin: PendingOrigin; source: string }>(
     `SELECT admin_user_id AS "adminUserId", origin, source FROM pending_lookups WHERE ${eligible}
         AND NOT (origin = 'daily' AND admin_user_id IN (SELECT id FROM admin_users WHERE username = ANY($3)))
-      ORDER BY (origin = 'daily') DESC, key DESC, admin_user_id LIMIT 1`,
+      ORDER BY (origin = 'daily') DESC, (source = '공사') DESC, key DESC, admin_user_id LIMIT 1`,
     [kind, sources, AUTO_SCAN_OFF],
   );
   if (!first[0]) return null;

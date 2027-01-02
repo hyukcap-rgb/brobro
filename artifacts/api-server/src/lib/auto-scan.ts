@@ -19,7 +19,8 @@ export async function logAutoScanScope(): Promise<void> {
   const { rows: admins } = await pool.query<{ id: number; username: string }>("SELECT id, username FROM admin_users ORDER BY id");
   for (const admin of admins) {
     const { notificationEmails: _emails, ...scope } = await getAppSettings(admin.id);
-    logger.info({ username: admin.username, autoScan: !AUTO_SCAN_OFF.includes(admin.username), ...scope }, "계정별 검색 범위");
+    const { rows: total } = await pool.query("SELECT count(*)::int AS matches, count(DISTINCT notice_number)::int AS notices FROM awarded_matches WHERE admin_user_id = $1", [admin.id]);
+    logger.info({ username: admin.username, autoScan: !AUTO_SCAN_OFF.includes(admin.username), ...scope, ...total[0] }, "계정별 검색 범위");
   }
   const { rows } = await pool.query(
     `SELECT u.username, m.work_category AS "workCategory", m.matched_keyword AS keyword, count(DISTINCT m.notice_number)::int AS notices,

@@ -274,7 +274,7 @@ export function startMissedReport(): void {
     .then(loadMissedRows)
     .then((rows) => {
       const notices = groupMissedNotices(rows);
-      const line = (n: MissedNotice) => `${n.rows[0]!.noticeNumber} ${n.rows[0]!.noticeName}: ${n.totalArea}㎡${n.aside ? ` [${n.aside}]` : ""}`;
+      const line = (n: MissedNotice) => `${n.rows[0]!.noticeNumber} ${n.rows[0]!.noticeName} (낙찰 ${(n.rows[0]!.awardDate ?? "").slice(0, 10)}, ${[...new Set(n.rows.map((row) => row.username))].join("·")}): ${n.totalArea}㎡ = ${[...new Set(n.rows.map((row) => row.quantityText ?? ""))].slice(0, 12).join(" + ")}${n.aside ? ` [${n.aside}]` : ""}`;
       logger.info(
         {
           missed: notices.filter((n) => !n.aside).length,

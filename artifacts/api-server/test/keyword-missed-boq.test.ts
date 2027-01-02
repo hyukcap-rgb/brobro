@@ -130,6 +130,24 @@ test("공종 칸과 품명 칸이 함께 있는 표준 내역서", async () => {
   assert.deepEqual(quantities(result), ["6,469 ㎡", "1,155 ㎡"]);
 });
 
+// 2027-01-02 사용자가 사진으로 보낸 내역서(하천재해예방사업, 공고번호 R26BK01799597)의 모양. A열이 비고, 수량이 단위보다 먼저 오고,
+// 머리행이 두 줄(합계 아래 단가·금액)이다. 사진에서 가려진 품명·규격·수량·단위 머리글은 표준 이름으로 채웠다.
+test("수량이 단위보다 먼저 오고 머리행이 두 줄인 하천 공사 내역서", async () => {
+  const rows: CellValue[][] = [
+    [null, null, null, null, null, null, null, "내역서"],
+    [null, "공종", "품      명", "규      격", "수  량", "단위", "합      계", null],
+    [null, null, null, null, null, null, "단  가", "금  액"],
+    [null, "2.", "호안공"],
+    [null, "2.1", "식생호안블럭"],
+    [null, null, "레미콘타설(장비사용타설)", "무근구조물", 291, "㎥"],
+    [null, null, "유로폼", "6회, 간단,0~7m", 822, "㎡"],
+    [null, null, "부직포설치", "육상(사면)", 5308, "㎡"],
+    [null, "3.", "구조물공"],
+  ];
+  const book = workbook([{ name: "원가계산서", rows: [["원가계산서"], ["직접재료비", 1000]] }, { name: "내역서", rows }]);
+  assert.deepEqual(quantities(await check(await save("공내역서.xlsx", book))), ["5,308 ㎡"]);
+});
+
 test("압축 파일 안의 내역서(첨부 이름은 .zip)", async () => {
   const zipPath = await save("공고자료.zip", zip([{ name: "내역/내역서.xlsx", data: workbook([{ name: "내역서", rows: STANDARD }]) }]));
   const files = (await extractZipRecursively(zipPath)).filter((file) => file.endsWith(".xlsx"));
