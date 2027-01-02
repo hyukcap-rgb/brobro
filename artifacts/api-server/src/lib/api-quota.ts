@@ -27,6 +27,8 @@ export async function ensureApiQuotaSchema(): Promise<void> {
         );
         ALTER TABLE api_quota_days ADD COLUMN IF NOT EXISTS scan_attempts INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE api_quota_days ADD COLUMN IF NOT EXISTS mail_sent_at TIMESTAMPTZ;
+        -- 이 칸을 만든 날의 메일은 07:29에 나갔다(발송 기록으로 확인).
+        UPDATE api_quota_days SET mail_sent_at = scan_finished_at WHERE day = '2027-01-02' AND mail_sent_at IS NULL AND scan_finished_at IS NOT NULL;
       `)
       .then(() => {
         ensured.done = true;
